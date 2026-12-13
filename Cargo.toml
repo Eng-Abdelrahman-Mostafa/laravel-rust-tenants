@@ -43,3 +43,7 @@ url = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
+
+[[example]]
+name = "minimal"
+path = "examples/minimal/main.rs"
