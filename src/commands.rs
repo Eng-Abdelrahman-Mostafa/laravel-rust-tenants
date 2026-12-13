@@ -542,3 +542,62 @@ impl PurgeTenant {
         Ok(0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    #[test]
+    fn run_keeps_its_own_flags_and_passes_the_rest_through() {
+        let run = RunForTenants::try_parse_from([
+            "tenants:run",
+            "--all",
+            "--type=school",
+            "--tenant-time=08:00",
+            "--without-overlapping",
+            "reports:send",
+            "--force",
+            "--all",
+        ])
+        .unwrap();
+        assert!(run.selection.all);
+        assert_eq!(run.selection.tenant_type.as_deref(), Some("school"));
+        assert_eq!(run.tenant_time.as_deref(), Some("08:00"));
+        assert!(run.without_overlapping);
+        assert_eq!(run.command, ["reports:send", "--force", "--all"]);
+    }
+
+    #[test]
+    fn selection_flags_parse() {
+        let migrate = MigrateTenants::try_parse_from([
+            "tenants:migrate",
+            "--tenant",
+            "1",
+            "--tenant",
+            "2",
+            "--tenants",
+            "3,4",
+            "--stop-on-failure",
+            "--concurrency",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(migrate.selection.tenant, ["1", "2"]);
+        assert_eq!(migrate.selection.tenants, ["3", "4"]);
+        assert!(migrate.options.stop_on_failure);
+        assert_eq!(migrate.options.concurrency, Some(2));
+        let built = crate::schedule::PerTenant::new("reports:send --force")
+            .of_type("school")
+            .at_tenant_time("08:00")
+            .without_overlapping()
+            .command_line();
+        let args: Vec<&str> = built.split(' ').collect();
+        let parsed = RunForTenants::try_parse_from(
+            std::iter::once("tenants:run").chain(args.into_iter().skip(1)),
+        )
+        .unwrap();
+        assert_eq!(parsed.command, ["reports:send", "--force"]);
+        assert!(parsed.without_overlapping);
+    }
+}
