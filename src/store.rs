@@ -383,6 +383,12 @@ impl TenantStore {
     /// Fails when a `TenantDeleting` listener fails or the delete fails.
     pub async fn delete(&self, tenant: &Tenant) -> Result<()> {
         events::dispatch(events::TenantDeleting { tenant: tenant.clone() }).await?;
+        self.delete_row(tenant).await
+    }
+
+    /// Delete the row, domains and lookups without dispatching `TenantDeleting` (purge dispatched
+    /// it before tearing anything down).
+    pub(crate) async fn delete_row(&self, tenant: &Tenant) -> Result<()> {
         let config = self.tenancy.config();
         let connection = self.connection()?;
         let driver = connection.driver();

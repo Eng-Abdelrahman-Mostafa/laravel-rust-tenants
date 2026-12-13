@@ -261,3 +261,68 @@ async fn jobs_restore_their_tenant_and_provisioning_can_be_queued() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn purge_previews_confirms_and_tears_down() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("purge", |builder| {
+        common::default_tenancy(builder).bootstrapper(tenancy::storage::Storage)
+    })
+    .with_envs([("TENANCY_STORAGE_ROOT", "target/lrt-storage")])
+    .create();
+    common::with_central(&app, "purge", async |tenancy: Tenancy| {
+        use tenancy::purge;
+
+        let provisioner = Provisioner::new(tenancy.clone());
+        let acme = provisioner
+            .provision_with_domains(Tenant::new(0), vec![("doomed.test".into(), DomainKind::Frontend, true)])
+            .await
+            .unwrap();
+        let survivor = provisioner.provision(Tenant::new(0)).await.unwrap();
+        tenancy
+            .run(acme.clone(), async {
+                tenancy::storage::disk().unwrap().put("a/b.txt", "x").await.unwrap();
+                add_note("doomed").await;
+            })
+            .await
+            .unwrap();
+        tenancy
+            .run(survivor.clone(), async { tenancy::storage::disk().unwrap().put("keep.txt", "y").await.unwrap() })
+            .await
+            .unwrap();
+
+        let plan = purge::preview(&tenancy, &acme).await.unwrap();
+        assert!(plan.allowed(), "{:?}", plan.refusals);
+        assert_eq!(plan.files, Some(1));
+        assert!(plan.database_exists);
+        assert_eq!(plan.domains.len(), 1);
+        assert!(plan.lines().iter().any(|line| line.contains("doomed.test")));
+
+        // Wrong confirmation: nothing happens.
+        assert!(purge::purge(&tenancy, &plan, "yes").await.is_err());
+        assert!(tenancy.store().find(&acme.id).await.unwrap().is_some());
+
+        let report = purge::purge(&tenancy, &plan, &acme.id.to_string()).await.unwrap();
+        assert!(report.steps.last().unwrap().contains("row"));
+        assert!(tenancy.store().find(&acme.id).await.unwrap().is_none());
+        assert!(tenancy.store().find_by_domain("doomed.test").await.unwrap().is_none());
+        let name = tenancy::bootstrap::database::database_name(&tenancy, &acme).unwrap();
+        assert!(!tenancy.admin().database_exists(&name).await.unwrap());
+
+        // The other tenant is untouched.
+        let kept = tenancy
+            .run(survivor.clone(), async { tenancy::storage::disk().unwrap().exists("keep.txt").await.unwrap() })
+            .await
+            .unwrap();
+        assert!(kept);
+        tenancy::storage::TenantDisk::for_tenant(&tenancy, &survivor).unwrap().delete_everything().await.unwrap();
+
+        // A plan with refusals is never executed, whatever the confirmation.
+        let mut refused = purge::preview(&tenancy, &survivor).await.unwrap();
+        refused.refusals.push("forced".into());
+        assert!(purge::purge(&tenancy, &refused, &survivor.id.to_string()).await.is_err());
+    })
+    .await;
+}

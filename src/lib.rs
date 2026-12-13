@@ -28,6 +28,7 @@ pub mod migrations;
 pub mod model;
 pub mod provider;
 pub mod provision;
+pub mod purge;
 pub mod queue;
 pub mod registry;
 pub mod resolver;
