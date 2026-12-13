@@ -13,8 +13,17 @@
 //! async fn impersonate(Params(token): Params<String>, auth: Auth<User>, session: Session) -> laravel::Result<Redirect> {
 //!     let redeemed = tenancy::impersonation::redeem(&tenancy, &token).await?;
 //!     let user = User::find_or_fail(redeemed.user_id.parse::<i64>()?).await?;
-//!     session.put(tenancy::impersonation::SESSION_KEY, &redeemed.impersonator)?;  // to show a banner / leave
+//!     let previous = auth.id().await?.map(|id| id.to_string());
 //!     auth.login(&user).await?;
+//!     tenancy::impersonation::enter(&session, &redeemed, previous);   // after login: it regenerates the session
+//!     Ok(Redirect::to(redeemed.redirect_to.as_deref().unwrap_or("/")))
+//! }
+//!
+//! // Leaving: restore whoever was signed in before (or nobody).
+//! async fn stop_impersonating(auth: Auth<User>, session: Session) -> laravel::Result<Redirect> {
+//!     let Some(state) = tenancy::impersonation::leave(&session) else { return Ok(Redirect::to("/")) };
+//!     auth.logout().await?;
+//!     if let Some(id) = state.previous_user_id { auth.login(&User::find_or_fail(id.parse::<i64>()?).await?).await?; }
 //!     Ok(Redirect::to(redeemed.redirect_to.as_deref().unwrap_or("/")))
 //! }
 //! ```
@@ -24,8 +33,11 @@
 //! (60 seconds by default), and only on its own tenant: redeeming it in central context or on
 //! another tenant's domain is refused without using it up.
 //!
-//! The framework's `Auth` is generic over the application's user model, so logging in and leaving
-//! impersonation (log out, then forget [`SESSION_KEY`]) stay in the application.
+//! The framework's `Auth` is generic over the application's user model, so the application performs
+//! the log-in and log-out; [`enter`], [`active`] and [`leave`] save and restore the impersonation
+//! state (who impersonates, whom, on which tenant, and who was signed in before) in the session.
+//! [`active`] ignores state saved on another tenant, so a shared session cookie can't carry an
+//! impersonation across tenants.
 
 use std::time::Duration;
 
@@ -38,8 +50,54 @@ use crate::sql::quote_identifier;
 use crate::store::{Statement, decode_id, id_value, val};
 use crate::tenancy::Tenancy;
 
-/// The session key an application can use to remember who is impersonating.
-pub const SESSION_KEY: &str = "tenancy.impersonator";
+/// The session key of the saved impersonation state.
+pub const SESSION_KEY: &str = "tenancy_impersonation";
+
+/// The impersonation state saved in the session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImpersonationState {
+    /// The tenant it applies to.
+    pub tenant_id: TenantId,
+    /// The impersonated user.
+    pub user_id: String,
+    /// Who is impersonating.
+    pub impersonator: Option<String>,
+    /// Who was signed in before, to restore on [`leave`].
+    pub previous_user_id: Option<String>,
+}
+
+/// Save the state of a redeemed impersonation, after logging the user in.
+pub fn enter(
+    session: &laravel::session::Session,
+    redeemed: &Impersonation,
+    previous_user_id: Option<String>,
+) {
+    session.put(
+        SESSION_KEY,
+        ImpersonationState {
+            tenant_id: redeemed.tenant_id.clone(),
+            user_id: redeemed.user_id.clone(),
+            impersonator: redeemed.impersonator.clone(),
+            previous_user_id,
+        },
+    );
+}
+
+/// The current impersonation, if one is active **for the current tenant**.
+#[must_use]
+pub fn active(session: &laravel::session::Session) -> Option<ImpersonationState> {
+    let state: ImpersonationState = session.get(SESSION_KEY)?;
+    (crate::current_id().as_ref() == Some(&state.tenant_id)).then_some(state)
+}
+
+/// End the impersonation: remove the state and return it, so the application can log out and
+/// sign `previous_user_id` back in. `None` when none is active for the current tenant (any stale
+/// state is removed all the same).
+pub fn leave(session: &laravel::session::Session) -> Option<ImpersonationState> {
+    let state = active(session);
+    session.forget(SESSION_KEY);
+    state
+}
 
 /// Options of a new token.
 #[derive(Debug, Clone)]

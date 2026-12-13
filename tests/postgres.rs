@@ -728,3 +728,102 @@ async fn resources_sync_between_central_and_tenants() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn impersonation_state_is_saved_restored_and_tenant_bound() {
+    use laravel::session::Session;
+    use serde_json::json;
+    use tenancy::impersonation::{self, Grant};
+
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("impsession", common::default_tenancy)
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.middleware(InitializeTenancy::new()).group(|route| {
+                    route.get("/enter", async |request: Request| {
+                        let session = request.session().unwrap();
+                        let tenancy = Tenancy::current_instance().await.unwrap();
+                        let token = request.header("x-token").unwrap_or_default().to_owned();
+                        match impersonation::redeem(&tenancy, &token).await {
+                            Ok(redeemed) => {
+                                impersonation::enter(session, &redeemed, Some("1".into()));
+                                Json(json!({ "ok": true }))
+                            }
+                            Err(_) => Json(json!({ "ok": false })),
+                        }
+                    });
+                    route.get("/state", async |session: Session| {
+                        Json(json!(impersonation::active(&session)))
+                    });
+                    route.get("/leave", async |session: Session| {
+                        Json(json!(impersonation::leave(&session)))
+                    });
+                });
+            });
+        })
+        .create();
+    let app = Arc::new(app);
+    let client = Arc::clone(&app);
+    common::with_central(&app, "impsession", async move |tenancy: Tenancy| {
+        let provisioner = Provisioner::new(tenancy.clone());
+        let acme = provisioner
+            .provision_with_domains(
+                Tenant::new(0),
+                vec![("acme.test".into(), DomainKind::Frontend, true)],
+            )
+            .await
+            .unwrap();
+        provisioner
+            .provision_with_domains(
+                Tenant::new(0),
+                vec![("globex.test".into(), DomainKind::Frontend, true)],
+            )
+            .await
+            .unwrap();
+        let token = impersonation::issue(
+            &tenancy,
+            &acme.id,
+            "42",
+            Grant::default().impersonator("ops"),
+        )
+        .await
+        .unwrap();
+
+        let entered = client
+            .get("http://acme.test/enter")
+            .header("x-token", &token)
+            .await;
+        assert_eq!(entered.json(), json!({ "ok": true }));
+        let saved = entered
+            .session(impersonation::SESSION_KEY)
+            .cloned()
+            .expect("state saved");
+        assert_eq!(saved["user_id"], "42");
+        assert_eq!(saved["previous_user_id"], "1");
+        assert_eq!(saved["impersonator"], "ops");
+
+        let session = json!({ impersonation::SESSION_KEY: saved });
+        // Active on its tenant, invisible on another tenant sharing the cookie.
+        let state = client
+            .get("http://acme.test/state")
+            .with_session(session.clone())
+            .await;
+        assert_eq!(state.json()["user_id"], "42");
+        let elsewhere = client
+            .get("http://globex.test/state")
+            .with_session(session.clone())
+            .await;
+        assert_eq!(elsewhere.json(), json!(null));
+
+        // Leaving returns what to restore and clears the state.
+        let left = client
+            .get("http://acme.test/leave")
+            .with_session(session)
+            .await;
+        assert_eq!(left.json()["previous_user_id"], "1");
+        left.assert_session_missing(impersonation::SESSION_KEY);
+    })
+    .await;
+}
