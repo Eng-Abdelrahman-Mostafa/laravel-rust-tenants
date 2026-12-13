@@ -327,6 +327,10 @@ impl Tenancy {
         tenant: impl Into<Arc<Tenant>>,
         future: F,
     ) -> Result<F::Output> {
+        // Box the caller's future once: the wrappers below then hold a pointer instead of copies
+        // of a future that can be large (an S3 or HTTP call), which in debug builds overflowed a
+        // 2 MiB worker stack.
+        let future = Box::pin(future);
         let tenant = tenant.into();
         events::notify(events::TenancyInitialized {
             tenant_id: tenant.id.clone(),
@@ -378,7 +382,7 @@ impl Tenancy {
     /// default database connection. Whatever was active before is current again afterwards.
     pub async fn central<F: Future>(&self, future: F) -> F::Output {
         let connection = Some(self.central_connection());
-        context::scope_frame(None, with_connection(connection, future)).await
+        context::scope_frame(None, with_connection(connection, Box::pin(future))).await
     }
 
     /// Run every bootstrapper, reverting the ones that ran if one fails.
