@@ -16,12 +16,16 @@ use crate::error::TenancyError;
 type HmacSha256 = Hmac<Sha256>;
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 fn mac(key: &[u8]) -> Result<HmacSha256, TenancyError> {
     if key.len() < 16 {
-        return Err(TenancyError::Config("the signing key must be at least 16 bytes".into()));
+        return Err(TenancyError::Config(
+            "the signing key must be at least 16 bytes".into(),
+        ));
     }
     HmacSha256::new_from_slice(key).map_err(|_| TenancyError::Config("invalid signing key".into()))
 }
@@ -31,7 +35,11 @@ fn mac(key: &[u8]) -> Result<HmacSha256, TenancyError> {
 /// # Errors
 ///
 /// Fails when the key is shorter than 16 bytes.
-pub fn sign(key: &[u8], mut claims: Map<String, Value>, ttl: Duration) -> Result<String, TenancyError> {
+pub fn sign(
+    key: &[u8],
+    mut claims: Map<String, Value>,
+    ttl: Duration,
+) -> Result<String, TenancyError> {
     claims.insert("exp".into(), Value::from(now() + ttl.as_secs()));
     let payload = URL_SAFE_NO_PAD.encode(Value::Object(claims).to_string());
     let mut mac = mac(key)?;
@@ -46,12 +54,19 @@ pub fn sign(key: &[u8], mut claims: Map<String, Value>, ttl: Duration) -> Result
 ///
 /// Returns [`TenancyError::InvalidSignature`] for a malformed, forged or expired token.
 pub fn verify(key: &[u8], token: &str) -> Result<Map<String, Value>, TenancyError> {
-    let (payload, signature) = token.split_once('.').ok_or(TenancyError::InvalidSignature)?;
-    let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| TenancyError::InvalidSignature)?;
+    let (payload, signature) = token
+        .split_once('.')
+        .ok_or(TenancyError::InvalidSignature)?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(signature)
+        .map_err(|_| TenancyError::InvalidSignature)?;
     let mut mac = mac(key)?;
     mac.update(payload.as_bytes());
-    mac.verify_slice(&signature).map_err(|_| TenancyError::InvalidSignature)?;
-    let payload = URL_SAFE_NO_PAD.decode(payload).map_err(|_| TenancyError::InvalidSignature)?;
+    mac.verify_slice(&signature)
+        .map_err(|_| TenancyError::InvalidSignature)?;
+    let payload = URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|_| TenancyError::InvalidSignature)?;
     let Ok(Value::Object(claims)) = serde_json::from_slice::<Value>(&payload) else {
         return Err(TenancyError::InvalidSignature);
     };
@@ -97,7 +112,10 @@ mod tests {
     fn rejects_tampering_and_other_keys() {
         let token = sign(KEY, Map::new(), Duration::from_secs(60)).unwrap();
         let (payload, signature) = token.split_once('.').unwrap();
-        let forged = format!("{}.{signature}", URL_SAFE_NO_PAD.encode(r#"{"t":1,"exp":99999999999}"#));
+        let forged = format!(
+            "{}.{signature}",
+            URL_SAFE_NO_PAD.encode(r#"{"t":1,"exp":99999999999}"#)
+        );
         assert!(verify(KEY, &forged).is_err());
         assert!(verify(b"another-key-another-key-another", &token).is_err());
         assert!(verify(KEY, payload).is_err());
@@ -110,7 +128,10 @@ mod tests {
         let payload = URL_SAFE_NO_PAD.encode(Value::Object(claims).to_string());
         let mut mac = mac(KEY).unwrap();
         mac.update(payload.as_bytes());
-        let token = format!("{payload}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()));
+        let token = format!(
+            "{payload}.{}",
+            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+        );
         assert!(verify(KEY, &token).is_err());
     }
 }

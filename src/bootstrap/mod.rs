@@ -22,10 +22,10 @@ use crate::error::Result;
 use crate::model::Tenant;
 
 pub mod database;
-pub mod overrides;
 pub mod logging;
+pub mod overrides;
 
-pub use database::{DatabasePerTenant, RowLevelSecurity, RlsMode, SchemaPerTenant};
+pub use database::{DatabasePerTenant, RlsMode, RowLevelSecurity, SchemaPerTenant};
 pub use logging::LogContext;
 pub use overrides::{ConfigOverrides, Overrides};
 
@@ -109,7 +109,9 @@ impl Scope {
     /// A value stored with [`insert`](Self::insert).
     #[must_use]
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.values.get(&TypeId::of::<T>()).and_then(|value| value.downcast_ref())
+        self.values
+            .get(&TypeId::of::<T>())
+            .and_then(|value| value.downcast_ref())
     }
 
     /// A shared handle to a stored value.

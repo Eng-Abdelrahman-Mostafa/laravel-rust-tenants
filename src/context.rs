@@ -50,7 +50,10 @@ pub(crate) fn set_process_frame(frame: Frame) -> bool {
     PROCESS_FRAME.set(frame).is_ok()
 }
 
-pub(crate) fn scope_frame<F: Future>(frame: Option<Frame>, future: F) -> impl Future<Output = F::Output> {
+pub(crate) fn scope_frame<F: Future>(
+    frame: Option<Frame>,
+    future: F,
+) -> impl Future<Output = F::Output> {
     FRAME.scope(frame, future)
 }
 

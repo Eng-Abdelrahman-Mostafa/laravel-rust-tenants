@@ -19,11 +19,15 @@ fn configure() -> ApplicationBuilder {
             ("TENANCY_STORAGE_ROOT", "target/tenancy-test-storage"),
         ])
         .with_providers(|providers| {
-            providers.add(TenancyServiceProvider::new().without_migrations().bootstrappers(|builder| {
-                builder
-                    .bootstrapper(ConfigOverrides::new().map_data("mail.from", "mail_from"))
-                    .bootstrapper(Storage)
-            }));
+            providers.add(
+                TenancyServiceProvider::new()
+                    .without_migrations()
+                    .bootstrappers(|builder| {
+                        builder
+                            .bootstrapper(ConfigOverrides::new().map_data("mail.from", "mail_from"))
+                            .bootstrapper(Storage)
+                    }),
+            );
         })
 }
 
@@ -36,8 +40,16 @@ async fn tenant_cache_is_isolated_and_flush_is_scoped() {
         let cache = tenancy::cache::tenant().unwrap();
         let ttl = Duration::from_secs(60);
 
-        tenancy.run(acme.clone(), cache.put("greeting", "hi acme", ttl)).await.unwrap().unwrap();
-        tenancy.run(globex.clone(), cache.put("greeting", "hi globex", ttl)).await.unwrap().unwrap();
+        tenancy
+            .run(acme.clone(), cache.put("greeting", "hi acme", ttl))
+            .await
+            .unwrap()
+            .unwrap();
+        tenancy
+            .run(globex.clone(), cache.put("greeting", "hi globex", ttl))
+            .await
+            .unwrap()
+            .unwrap();
         cache.put("greeting", "hi central", ttl).await.unwrap();
 
         let read = |tenant: Option<Arc<Tenant>>| {
@@ -45,34 +57,66 @@ async fn tenant_cache_is_isolated_and_flush_is_scoped() {
             let cache = cache.clone();
             async move {
                 match tenant {
-                    Some(tenant) => tenancy.run(tenant, cache.get::<String>("greeting")).await.unwrap().unwrap(),
+                    Some(tenant) => tenancy
+                        .run(tenant, cache.get::<String>("greeting"))
+                        .await
+                        .unwrap()
+                        .unwrap(),
                     None => cache.get::<String>("greeting").await.unwrap(),
                 }
             }
         };
         assert_eq!(read(Some(acme.clone())).await.as_deref(), Some("hi acme"));
-        assert_eq!(read(Some(globex.clone())).await.as_deref(), Some("hi globex"));
+        assert_eq!(
+            read(Some(globex.clone())).await.as_deref(),
+            Some("hi globex")
+        );
         assert_eq!(read(None).await.as_deref(), Some("hi central"));
 
         // Counters are namespaced too.
-        tenancy.run(acme.clone(), cache.increment_or_add("hits", 1, ttl)).await.unwrap().unwrap();
-        let hits = tenancy.run(globex.clone(), cache.get::<i64>("hits")).await.unwrap().unwrap();
+        tenancy
+            .run(acme.clone(), cache.increment_or_add("hits", 1, ttl))
+            .await
+            .unwrap()
+            .unwrap();
+        let hits = tenancy
+            .run(globex.clone(), cache.get::<i64>("hits"))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(hits, None);
 
         // Flushing inside a tenant only invalidates that tenant.
-        tenancy.run(acme.clone(), cache.flush()).await.unwrap().unwrap();
+        tenancy
+            .run(acme.clone(), cache.flush())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(read(Some(acme.clone())).await, None);
-        assert_eq!(read(Some(globex.clone())).await.as_deref(), Some("hi globex"));
+        assert_eq!(
+            read(Some(globex.clone())).await.as_deref(),
+            Some("hi globex")
+        );
         assert_eq!(read(None).await.as_deref(), Some("hi central"));
 
         // Bumping another tenant's version from central context.
-        tenancy::cache::bump_version(Some(&TenantId::Int(2))).await.unwrap();
+        tenancy::cache::bump_version(Some(&TenantId::Int(2)))
+            .await
+            .unwrap();
         assert_eq!(read(Some(globex.clone())).await, None);
 
         // The central store is never namespaced.
         let central = tenancy::cache::central().unwrap();
-        tenancy.run(acme.clone(), central.put("platform", "shared", ttl)).await.unwrap().unwrap();
-        let shared = tenancy.run(globex.clone(), central.get::<String>("platform")).await.unwrap().unwrap();
+        tenancy
+            .run(acme.clone(), central.put("platform", "shared", ttl))
+            .await
+            .unwrap()
+            .unwrap();
+        let shared = tenancy
+            .run(globex.clone(), central.get::<String>("platform"))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(shared.as_deref(), Some("shared"));
 
         // Locks are per tenant, and owned.
@@ -84,7 +128,11 @@ async fn tenant_cache_is_isolated_and_flush_is_scoped() {
                     .run(tenant, async move {
                         let first = cache.lock("job", Duration::from_secs(10));
                         let acquired = first.acquire().await.unwrap();
-                        let second = cache.lock("job", Duration::from_secs(10)).acquire().await.unwrap();
+                        let second = cache
+                            .lock("job", Duration::from_secs(10))
+                            .acquire()
+                            .await
+                            .unwrap();
                         let released = first.release().await.unwrap();
                         (acquired, second, released)
                     })
@@ -146,7 +194,9 @@ async fn spawn_carries_the_tenant_and_tokio_spawn_does_not() {
         let tenancy = Tenancy::current_instance().await.unwrap();
         let (carried, lost) = tenancy
             .run(Tenant::new(5), async {
-                let carried = tenancy::spawn(async { tenancy::current_id() }).await.unwrap();
+                let carried = tenancy::spawn(async { tenancy::current_id() })
+                    .await
+                    .unwrap();
                 let lost = tokio::spawn(async { tenancy::current_id() }).await.unwrap();
                 (carried, lost)
             })

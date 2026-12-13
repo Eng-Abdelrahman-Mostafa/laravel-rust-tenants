@@ -17,7 +17,10 @@ pub fn central() -> laravel::db::Migrations {
 }
 
 pub(crate) fn config() -> TenancyConfig {
-    laravel::config().get::<TenancyConfig>().cloned().unwrap_or_default()
+    laravel::config()
+        .get::<TenancyConfig>()
+        .cloned()
+        .unwrap_or_default()
 }
 
 pub(crate) fn tenant_id_column(table: &mut laravel::db::schema::Blueprint, kind: IdKind) {

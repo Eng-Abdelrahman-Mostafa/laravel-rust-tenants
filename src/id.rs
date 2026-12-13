@@ -44,11 +44,16 @@ impl TenantId {
     pub fn parse(kind: IdKind, value: &str) -> Result<Self, TenancyError> {
         let invalid = || TenancyError::InvalidTenantId(value.to_owned());
         match kind {
-            IdKind::BigInt => value.parse::<i64>().map(TenantId::Int).map_err(|_| invalid()),
+            IdKind::BigInt => value
+                .parse::<i64>()
+                .map(TenantId::Int)
+                .map_err(|_| invalid()),
             IdKind::String => {
                 if !value.is_empty()
                     && value.len() <= 64
-                    && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && value
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 {
                     Ok(TenantId::Str(value.to_owned()))
                 } else {
@@ -156,9 +161,15 @@ mod tests {
 
     #[test]
     fn parses_each_kind() {
-        assert_eq!(TenantId::parse(IdKind::BigInt, "42").unwrap(), TenantId::Int(42));
+        assert_eq!(
+            TenantId::parse(IdKind::BigInt, "42").unwrap(),
+            TenantId::Int(42)
+        );
         assert!(TenantId::parse(IdKind::BigInt, "x").is_err());
-        assert_eq!(TenantId::parse(IdKind::String, "acme-co").unwrap(), TenantId::Str("acme-co".into()));
+        assert_eq!(
+            TenantId::parse(IdKind::String, "acme-co").unwrap(),
+            TenantId::Str("acme-co".into())
+        );
         assert!(TenantId::parse(IdKind::String, "acme co").is_err());
         assert!(TenantId::parse(IdKind::String, "a'; drop").is_err());
         let uuid = TenantId::new_uuid().to_string();
@@ -169,7 +180,10 @@ mod tests {
     #[test]
     fn serializes_as_number_or_string() {
         assert_eq!(serde_json::to_string(&TenantId::Int(7)).unwrap(), "7");
-        assert_eq!(serde_json::to_string(&TenantId::from("acme")).unwrap(), "\"acme\"");
+        assert_eq!(
+            serde_json::to_string(&TenantId::from("acme")).unwrap(),
+            "\"acme\""
+        );
         let back: TenantId = serde_json::from_str("7").unwrap();
         assert_eq!(back, TenantId::Int(7));
     }

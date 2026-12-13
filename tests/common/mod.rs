@@ -39,7 +39,10 @@ pub fn postgres_available() -> bool {
 }
 
 /// An application whose central database is a fresh `lrt_<label>_<run>` database.
-pub fn configure(label: &str, tenancy: impl Fn(TenancyBuilder) -> TenancyBuilder + Send + Sync + 'static) -> ApplicationBuilder {
+pub fn configure(
+    label: &str,
+    tenancy: impl Fn(TenancyBuilder) -> TenancyBuilder + Send + Sync + 'static,
+) -> ApplicationBuilder {
     let central = tenancy::testing::database_name(label);
     let url = format!("{}/{central}", server_url());
     Application::configure()
@@ -60,13 +63,16 @@ pub fn configure(label: &str, tenancy: impl Fn(TenancyBuilder) -> TenancyBuilder
         })
         .with_providers(move |providers| {
             let tenancy = std::sync::Arc::new(tenancy);
-            providers.add(TenancyServiceProvider::new().bootstrappers(move |builder| tenancy(builder)));
+            providers
+                .add(TenancyServiceProvider::new().bootstrappers(move |builder| tenancy(builder)));
         })
 }
 
 /// The default service: database per tenant, the fixture migrations.
 pub fn default_tenancy(builder: TenancyBuilder) -> TenancyBuilder {
-    builder.default_bootstrappers().tenant_migrations(tenant_migrations())
+    builder
+        .default_bootstrappers()
+        .tenant_migrations(tenant_migrations())
 }
 
 /// Create the central database, migrate it, run `test`, then drop every database of this run
@@ -88,7 +94,9 @@ where
             tenancy::testing::fresh_central(&tenancy, &tenancy::migrations::central())
                 .await
                 .unwrap();
-            let outcome = std::panic::AssertUnwindSafe(test(tenancy.clone())).catch_unwind().await;
+            let outcome = std::panic::AssertUnwindSafe(test(tenancy.clone()))
+                .catch_unwind()
+                .await;
             // Drop this test's tenant databases (their names carry the run id), then central.
             tenancy.registry().flush_idle();
             for tenant in tenancy.store().all(None).await.unwrap_or_default() {

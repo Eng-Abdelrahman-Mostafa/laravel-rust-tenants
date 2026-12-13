@@ -248,7 +248,9 @@ impl TenancyConfig {
         if let Some(concurrency) = env.get("TENANCY_CONCURRENCY") {
             config.concurrency = concurrency;
         }
-        config.signing_key = env.get("TENANCY_SIGNING_KEY").or_else(|| env.get("APP_KEY"));
+        config.signing_key = env
+            .get("TENANCY_SIGNING_KEY")
+            .or_else(|| env.get("APP_KEY"));
         config
     }
 

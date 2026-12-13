@@ -70,7 +70,9 @@ impl TenancyBuilder {
     /// and [`LogContext`](crate::bootstrap::LogContext).
     #[must_use]
     pub fn default_bootstrappers(self) -> Self {
-        use crate::bootstrap::{ConfigOverrides, DatabasePerTenant, LogContext, RowLevelSecurity, SchemaPerTenant};
+        use crate::bootstrap::{
+            ConfigOverrides, DatabasePerTenant, LogContext, RowLevelSecurity, SchemaPerTenant,
+        };
         use crate::config::Isolation;
         let builder = match self.config.database.isolation {
             Isolation::Database => self.bootstrapper(DatabasePerTenant::new()),
@@ -78,7 +80,9 @@ impl TenancyBuilder {
             Isolation::RowLevelSecurity => self.bootstrapper(RowLevelSecurity::new()),
             Isolation::None => self,
         };
-        builder.bootstrapper(ConfigOverrides::new()).bootstrapper(LogContext)
+        builder
+            .bootstrapper(ConfigOverrides::new())
+            .bootstrapper(LogContext)
     }
 
     /// Set the tenant migrations.
@@ -153,14 +157,19 @@ impl TenancyBuilder {
     /// Build the service.
     #[must_use]
     pub fn build(self) -> Tenancy {
-        let backend = self.backend.unwrap_or_else(|| Arc::new(DatabaseManagerBackend));
+        let backend = self
+            .backend
+            .unwrap_or_else(|| Arc::new(DatabaseManagerBackend));
         let registry = ConnectionRegistry::new(
             backend,
             self.config.database.max_open_pools,
             self.config.database.on_registry_full,
         );
         let central_connection = OnceLock::new();
-        if let Some(name) = self.central_connection.or_else(|| self.config.central_connection.clone()) {
+        if let Some(name) = self
+            .central_connection
+            .or_else(|| self.config.central_connection.clone())
+        {
             let _ = central_connection.set(name);
         }
         Tenancy {
@@ -288,7 +297,8 @@ impl Tenancy {
         }
         GLOBAL.get().cloned().ok_or_else(|| {
             TenancyError::Config(
-                "no Tenancy service: register TenancyServiceProvider or call Tenancy::set_global".into(),
+                "no Tenancy service: register TenancyServiceProvider or call Tenancy::set_global"
+                    .into(),
             )
             .into()
         })
@@ -312,7 +322,11 @@ impl Tenancy {
     /// # Errors
     ///
     /// Returns [`TenancyError::BootstrapFailed`] when a bootstrapper fails.
-    pub async fn run<F: Future>(&self, tenant: impl Into<Arc<Tenant>>, future: F) -> Result<F::Output> {
+    pub async fn run<F: Future>(
+        &self,
+        tenant: impl Into<Arc<Tenant>>,
+        future: F,
+    ) -> Result<F::Output> {
         let tenant = tenant.into();
         events::notify(events::TenancyInitialized {
             tenant_id: tenant.id.clone(),
@@ -338,10 +352,13 @@ impl Tenancy {
         };
         let span = tracing::info_span!("tenancy", tenant_id = %tenant.id);
         let connection = scope.connection().map(str::to_owned);
-        let outcome = AssertUnwindSafe(context::scope_frame(Some(frame), with_connection(connection, future)))
-            .catch_unwind()
-            .instrument(span)
-            .await;
+        let outcome = AssertUnwindSafe(context::scope_frame(
+            Some(frame),
+            with_connection(connection, future),
+        ))
+        .catch_unwind()
+        .instrument(span)
+        .await;
         guard.armed = false;
 
         self.central(self.revert(&tenant, &scope, self.inner.bootstrappers.len()))
@@ -434,7 +451,10 @@ impl Tenancy {
 
 /// Make `connection` the default database connection for `future`, if set and running inside an
 /// application (outside one there is no database manager to scope).
-pub(crate) fn with_connection<F: Future>(connection: Option<String>, future: F) -> impl Future<Output = F::Output> {
+pub(crate) fn with_connection<F: Future>(
+    connection: Option<String>,
+    future: F,
+) -> impl Future<Output = F::Output> {
     match connection.filter(|_| laravel::context::Context::current().is_some()) {
         Some(name) => Either::Left(laravel::db::using_connection(name, future)),
         None => Either::Right(future),

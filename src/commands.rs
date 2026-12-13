@@ -56,14 +56,24 @@ impl TenantSelection {
     /// Fails when nothing is selected, an id is invalid or unknown, or on database errors.
     pub async fn resolve(&self, tenancy: &Tenancy) -> Result<Vec<Tenant>> {
         let store = tenancy.store();
-        let ids: Vec<&String> = self.tenant.iter().chain(&self.tenants).filter(|id| !id.trim().is_empty()).collect();
+        let ids: Vec<&String> = self
+            .tenant
+            .iter()
+            .chain(&self.tenants)
+            .filter(|id| !id.trim().is_empty())
+            .collect();
         if self.all && !ids.is_empty() {
-            return Err(TenancyError::Config("use either --all or tenant ids, not both".into()).into());
+            return Err(
+                TenancyError::Config("use either --all or tenant ids, not both".into()).into(),
+            );
         }
         let tenants = if self.all {
             store.all(self.tenant_type.as_deref()).await?
         } else if ids.is_empty() {
-            return Err(TenancyError::Config("choose tenants with --tenant, --tenants or --all".into()).into());
+            return Err(TenancyError::Config(
+                "choose tenants with --tenant, --tenants or --all".into(),
+            )
+            .into());
         } else {
             let mut tenants = Vec::new();
             for id in ids {
@@ -74,7 +84,10 @@ impl TenantSelection {
                 }
             }
             match &self.tenant_type {
-                Some(kind) => tenants.into_iter().filter(|tenant| tenant.tenant_type.as_deref() == Some(kind)).collect(),
+                Some(kind) => tenants
+                    .into_iter()
+                    .filter(|tenant| tenant.tenant_type.as_deref() == Some(kind))
+                    .collect(),
                 None => tenants,
             }
         };
@@ -107,7 +120,9 @@ fn report(console: &mut Console) -> impl FnMut(&Outcome) + '_ {
     |outcome| {
         let elapsed = format!("{:.0?}", outcome.elapsed);
         match &outcome.status {
-            Status::Succeeded(message) => console.success(format!("[{}] {message} ({elapsed})", outcome.tenant_id)),
+            Status::Succeeded(message) => {
+                console.success(format!("[{}] {message} ({elapsed})", outcome.tenant_id))
+            }
             Status::Failed(message) => console.error(format!("[{}] {message}", outcome.tenant_id)),
             Status::Skipped => console.warn(format!("[{}] skipped", outcome.tenant_id)),
         }
@@ -145,8 +160,16 @@ impl ListTenants {
         let mut rows = Vec::with_capacity(tenants.len());
         for tenant in &tenants {
             let domains = store.domains(&tenant.id).await?;
-            let domains = domains.iter().map(|domain| domain.domain.as_str()).collect::<Vec<_>>().join(", ");
-            let maintenance = if tenant.maintenance().is_some() { "yes" } else { "" };
+            let domains = domains
+                .iter()
+                .map(|domain| domain.domain.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let maintenance = if tenant.maintenance().is_some() {
+                "yes"
+            } else {
+                ""
+            };
             rows.push([
                 tenant.id.to_string(),
                 tenant.tenant_type.clone().unwrap_or_default(),
@@ -177,7 +200,10 @@ impl MigrateTenants {
         if tenancy.shares_tenant_database() {
             // One shared database: migrate it once, whatever the selection.
             let report = tenancy.migrate_shared().await?;
-            console.success(format!("Shared tenant tables: {} migrations ran", report.migrations.len()));
+            console.success(format!(
+                "Shared tenant tables: {} migrations ran",
+                report.migrations.len()
+            ));
             return Ok(0);
         }
         let tenants = self.selection.resolve(&tenancy).await?;
@@ -222,7 +248,10 @@ impl RollbackTenants {
         let tenancy = tenancy().await?;
         if tenancy.shares_tenant_database() {
             let report = tenancy.rollback_shared(self.batches).await?;
-            console.success(format!("Shared tenant tables: {} migrations rolled back", report.migrations.len()));
+            console.success(format!(
+                "Shared tenant tables: {} migrations rolled back",
+                report.migrations.len()
+            ));
             return Ok(0);
         }
         let tenants = self.selection.resolve(&tenancy).await?;
@@ -236,7 +265,10 @@ impl RollbackTenants {
                     let tenancy = tenancy.clone();
                     async move {
                         let report = tenancy.rollback(tenant, batches).await?;
-                        Ok(format!("{} migrations rolled back", report.migrations.len()))
+                        Ok(format!(
+                            "{} migrations rolled back",
+                            report.migrations.len()
+                        ))
                     }
                 },
                 report(console),
@@ -292,6 +324,13 @@ pub struct RunForTenants {
     selection: TenantSelection,
     #[command(flatten)]
     options: RunOptions,
+    /// Only tenants whose local time (their `timezone`, else UTC) is this `HH:MM` now.
+    #[arg(long, value_name = "HH:MM")]
+    tenant_time: Option<String>,
+    /// Skip a tenant whose previous run of this command is still going (a lock per tenant in the
+    /// central cache store).
+    #[arg(long)]
+    without_overlapping: bool,
     /// The command to run, and its arguments.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     command: Vec<String>,
@@ -301,8 +340,22 @@ pub struct RunForTenants {
 impl RunForTenants {
     async fn handle(self, console: &mut Console) -> Result<u8> {
         let tenancy = tenancy().await?;
-        let tenants = self.selection.resolve(&tenancy).await?;
+        let mut tenants = self.selection.resolve(&tenancy).await?;
+        if let Some(at) = &self.tenant_time {
+            let mut due = Vec::new();
+            for tenant in tenants {
+                if crate::schedule::is_local_time(tenant.timezone().as_deref(), at)? {
+                    due.push(tenant);
+                }
+            }
+            tenants = due;
+            if tenants.is_empty() {
+                return Ok(0);
+            }
+        }
         let exe = std::env::current_exe().map_err(laravel::Error::from)?;
+        let without_overlapping = self.without_overlapping;
+        let lock_name = format!("run:{}", self.command.join(" "));
         let command = Arc::new(self.command);
         let summary = self
             .options
@@ -312,28 +365,53 @@ impl RunForTenants {
                 |tenant| {
                     let exe = exe.clone();
                     let command = Arc::clone(&command);
+                    let lock_name =
+                        crate::queue::TenantKey::tenant(tenant.id.clone()).scoped(&lock_name);
                     async move {
-                        let output = tokio::process::Command::new(exe)
-                            .arg("--no-interaction")
-                            .args(command.iter())
-                            .env(crate::provider::PROCESS_TENANT_ENV, tenant.id.to_string())
-                            .kill_on_drop(true)
-                            .output()
-                            .await
-                            .map_err(laravel::Error::from)?;
-                        let tail = |bytes: &[u8]| {
-                            String::from_utf8_lossy(bytes).lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim().to_owned()
-                        };
-                        if output.status.success() {
-                            Ok(tail(&output.stdout))
-                        } else {
-                            let mut message = format!("exited with {}", output.status);
-                            let detail = tail(&output.stderr);
-                            if !detail.is_empty() {
-                                let _ = write!(message, ": {detail}");
+                        let lock = if without_overlapping {
+                            let lock = crate::cache::central()?
+                                .lock(&lock_name, std::time::Duration::from_secs(24 * 3600));
+                            if !lock.acquire().await? {
+                                return Ok("still running from an earlier run; skipped".to_owned());
                             }
-                            Err(TenancyError::Config(message).into())
+                            Some(lock)
+                        } else {
+                            None
+                        };
+                        let result = async {
+                            let output = tokio::process::Command::new(exe)
+                                .arg("--no-interaction")
+                                .args(command.iter())
+                                .env(crate::provider::PROCESS_TENANT_ENV, tenant.id.to_string())
+                                .kill_on_drop(true)
+                                .output()
+                                .await
+                                .map_err(laravel::Error::from)?;
+                            let tail = |bytes: &[u8]| {
+                                String::from_utf8_lossy(bytes)
+                                    .lines()
+                                    .rev()
+                                    .find(|line| !line.trim().is_empty())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_owned()
+                            };
+                            if output.status.success() {
+                                Ok(tail(&output.stdout))
+                            } else {
+                                let mut message = format!("exited with {}", output.status);
+                                let detail = tail(&output.stderr);
+                                if !detail.is_empty() {
+                                    let _ = write!(message, ": {detail}");
+                                }
+                                Err(TenancyError::Config(message).into())
+                            }
                         }
+                        .await;
+                        if let Some(lock) = lock {
+                            lock.release().await?;
+                        }
+                        result
                     }
                 },
                 report(console),
@@ -397,7 +475,11 @@ impl TenantMaintenance {
             console.success(format!(
                 "[{}] maintenance {}",
                 tenant.id,
-                if self.switch == Switch::On { "on" } else { "off" }
+                if self.switch == Switch::On {
+                    "on"
+                } else {
+                    "off"
+                }
             ));
         }
         Ok(0)
@@ -441,7 +523,10 @@ impl PurgeTenant {
             Some(confirmation) => confirmation,
             None if console.is_interactive() => {
                 console
-                    .ask(format!("Type the tenant id ({}) to delete it permanently", plan.confirmation()))
+                    .ask(format!(
+                        "Type the tenant id ({}) to delete it permanently",
+                        plan.confirmation()
+                    ))
                     .await?
             }
             None => {

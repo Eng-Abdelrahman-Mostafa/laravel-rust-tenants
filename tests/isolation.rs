@@ -13,7 +13,9 @@ laravel::db::migrations!(fn rls_migrations = "tests/fixtures/rls_migrations");
 async fn bodies(table: &str) -> Vec<String> {
     tenancy::db::connection()
         .unwrap()
-        .query(laravel::db::AssertSqlSafe(format!("SELECT body FROM {table} ORDER BY id")))
+        .query(laravel::db::AssertSqlSafe(format!(
+            "SELECT body FROM {table} ORDER BY id"
+        )))
         .select()
         .await
         .unwrap()
@@ -24,7 +26,9 @@ async fn bodies(table: &str) -> Vec<String> {
 
 async fn insert(table: &str, body: &str) -> laravel::Result<()> {
     tenancy::db::connection()?
-        .query(laravel::db::AssertSqlSafe(format!("INSERT INTO {table} (body) VALUES ($1)")))
+        .query(laravel::db::AssertSqlSafe(format!(
+            "INSERT INTO {table} (body) VALUES ($1)"
+        )))
         .bind(body.to_owned())
         .statement()
         .await
@@ -41,18 +45,40 @@ async fn schema_per_tenant_isolates() {
             .bootstrapper(SchemaPerTenant::new())
             .tenant_migrations(common::tenant_migrations())
     })
-    .with_config(|config, _| config.section_mut::<TenancyConfig>().database.isolation = Isolation::Schema)
+    .with_config(|config, _| {
+        config.section_mut::<TenancyConfig>().database.isolation = Isolation::Schema
+    })
     .create();
     common::with_central(&app, "schema", async |tenancy: Tenancy| {
         let provisioner = Provisioner::new(tenancy.clone());
         let acme = provisioner.provision(Tenant::new(0)).await.unwrap();
         let globex = provisioner.provision(Tenant::new(0)).await.unwrap();
-        assert!(tenancy.admin().schema_exists(&tenancy::bootstrap::database::schema_name(&tenancy, &acme).unwrap()).await.unwrap());
+        assert!(
+            tenancy
+                .admin()
+                .schema_exists(&tenancy::bootstrap::database::schema_name(&tenancy, &acme).unwrap())
+                .await
+                .unwrap()
+        );
 
-        tenancy.run(acme.clone(), insert("notes", "acme")).await.unwrap().unwrap();
-        tenancy.run(globex.clone(), insert("notes", "globex")).await.unwrap().unwrap();
-        assert_eq!(tenancy.run(acme.clone(), bodies("notes")).await.unwrap(), ["acme"]);
-        assert_eq!(tenancy.run(globex.clone(), bodies("notes")).await.unwrap(), ["globex"]);
+        tenancy
+            .run(acme.clone(), insert("notes", "acme"))
+            .await
+            .unwrap()
+            .unwrap();
+        tenancy
+            .run(globex.clone(), insert("notes", "globex"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tenancy.run(acme.clone(), bodies("notes")).await.unwrap(),
+            ["acme"]
+        );
+        assert_eq!(
+            tenancy.run(globex.clone(), bodies("notes")).await.unwrap(),
+            ["globex"]
+        );
 
         // The central schema has no tenant tables, and its search path never includes a tenant's.
         let central = tenancy.central_db().unwrap();
@@ -78,11 +104,13 @@ async fn row_level_security_isolates_and_fails_closed() {
     let central = tenancy::testing::database_name("rls");
     let role_url = format!(
         "{}/{central}",
-        common::server_url().replace("://", &format!("://{role}:lrt-secret@")).replacen(
-            &format!("{}@", std::env::var("USER").unwrap_or_default()),
-            "",
-            1
-        )
+        common::server_url()
+            .replace("://", &format!("://{role}:lrt-secret@"))
+            .replacen(
+                &format!("{}@", std::env::var("USER").unwrap_or_default()),
+                "",
+                1
+            )
     );
     let app = common::configure("rls", |builder| {
         builder
@@ -103,35 +131,70 @@ async fn row_level_security_isolates_and_fails_closed() {
         let admin = tenancy.central_db().unwrap();
         let run = |sql: String| {
             let admin = admin.clone();
-            async move { admin.query(laravel::db::AssertSqlSafe(sql)).unprepared().await.unwrap() }
+            async move {
+                admin
+                    .query(laravel::db::AssertSqlSafe(sql))
+                    .unprepared()
+                    .await
+                    .unwrap()
+            }
         };
         run(format!(r#"DROP ROLE IF EXISTS "{role}""#)).await;
-        run(format!(r#"CREATE ROLE "{role}" LOGIN PASSWORD 'lrt-secret' NOSUPERUSER NOBYPASSRLS"#)).await;
+        run(format!(
+            r#"CREATE ROLE "{role}" LOGIN PASSWORD 'lrt-secret' NOSUPERUSER NOBYPASSRLS"#
+        ))
+        .await;
 
         tenancy.migrate_shared().await.unwrap();
         run(format!(r#"GRANT USAGE ON SCHEMA public TO "{role}""#)).await;
         run(format!(r#"GRANT SELECT, INSERT ON rls_notes TO "{role}""#)).await;
-        run(format!(r#"GRANT USAGE ON SEQUENCE rls_notes_id_seq TO "{role}""#)).await;
+        run(format!(
+            r#"GRANT USAGE ON SEQUENCE rls_notes_id_seq TO "{role}""#
+        ))
+        .await;
 
         let provisioner = Provisioner::new(tenancy.clone());
         let acme = provisioner.provision(Tenant::new(0)).await.unwrap();
         let globex = provisioner.provision(Tenant::new(0)).await.unwrap();
 
-        tenancy.run(acme.clone(), insert("rls_notes", "acme")).await.unwrap().unwrap();
-        tenancy.run(globex.clone(), insert("rls_notes", "globex")).await.unwrap().unwrap();
-        assert_eq!(tenancy.run(acme.clone(), bodies("rls_notes")).await.unwrap(), ["acme"]);
-        assert_eq!(tenancy.run(globex.clone(), bodies("rls_notes")).await.unwrap(), ["globex"]);
+        tenancy
+            .run(acme.clone(), insert("rls_notes", "acme"))
+            .await
+            .unwrap()
+            .unwrap();
+        tenancy
+            .run(globex.clone(), insert("rls_notes", "globex"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tenancy
+                .run(acme.clone(), bodies("rls_notes"))
+                .await
+                .unwrap(),
+            ["acme"]
+        );
+        assert_eq!(
+            tenancy
+                .run(globex.clone(), bodies("rls_notes"))
+                .await
+                .unwrap(),
+            ["globex"]
+        );
 
         // tenancy::db::transaction sets the tenant transaction-locally.
         let in_tx = tenancy
-            .run(acme.clone(), tenancy::db::transaction(async |tx| {
-                let row = tx
-                    .query("SELECT count(*)::bigint AS n FROM rls_notes")
-                    .select_one()
-                    .await?
-                    .expect("one row");
-                row.try_get::<i64>("n")
-            }))
+            .run(
+                acme.clone(),
+                tenancy::db::transaction(async |tx| {
+                    let row = tx
+                        .query("SELECT count(*)::bigint AS n FROM rls_notes")
+                        .select_one()
+                        .await?
+                        .expect("one row");
+                    row.try_get::<i64>("n")
+                }),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -148,7 +211,12 @@ async fn row_level_security_isolates_and_fails_closed() {
             .try_get::<i64>("n")
             .unwrap();
         assert_eq!(visible, 0);
-        assert!(bare.query("INSERT INTO rls_notes (body) VALUES ('stray')").statement().await.is_err());
+        assert!(
+            bare.query("INSERT INTO rls_notes (body) VALUES ('stray')")
+                .statement()
+                .await
+                .is_err()
+        );
 
         laravel::db::manager().disconnect("rls_app");
         tenancy.registry().flush_idle();
@@ -156,6 +224,13 @@ async fn row_level_security_isolates_and_fails_closed() {
     .await;
     // The role owns nothing once the database is gone.
     let _ = std::process::Command::new("psql")
-        .args(["-h", "127.0.0.1", "-d", "postgres", "-c", &format!(r#"DROP ROLE IF EXISTS "{role}""#)])
+        .args([
+            "-h",
+            "127.0.0.1",
+            "-d",
+            "postgres",
+            "-c",
+            &format!(r#"DROP ROLE IF EXISTS "{role}""#),
+        ])
         .output();
 }

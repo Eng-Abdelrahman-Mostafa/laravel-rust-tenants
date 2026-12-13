@@ -63,7 +63,11 @@ impl TenantStore {
 
     async fn namespace(&self) -> Result<String> {
         let scope = Self::scope_name(crate::current_id().as_ref());
-        let version = self.inner.get::<i64>(&self.version_key(&scope)).await?.unwrap_or(0);
+        let version = self
+            .inner
+            .get::<i64>(&self.version_key(&scope))
+            .await?
+            .unwrap_or(0);
         Ok(format!("{}:{scope}:v{version}:", self.prefix))
     }
 
@@ -82,7 +86,9 @@ impl TenantStore {
     /// Fails when the inner store can't be written.
     pub async fn bump(&self, tenant: Option<&TenantId>) -> Result<i64> {
         let scope = Self::scope_name(tenant);
-        self.inner.increment_or_add(&self.version_key(&scope), 1, VERSION_TTL).await
+        self.inner
+            .increment_or_add(&self.version_key(&scope), 1, VERSION_TTL)
+            .await
     }
 }
 
@@ -92,16 +98,23 @@ fn parse(value: &str) -> Result<serde_json::Value> {
 
 impl Store for TenantStore {
     async fn get(&self, key: &str) -> Result<Option<String>> {
-        let value = self.inner.get::<serde_json::Value>(&self.key(key).await?).await?;
+        let value = self
+            .inner
+            .get::<serde_json::Value>(&self.key(key).await?)
+            .await?;
         Ok(value.map(|value| value.to_string()))
     }
 
     async fn put(&self, key: &str, value: String, ttl: Duration) -> Result<()> {
-        self.inner.put(&self.key(key).await?, parse(&value)?, ttl).await
+        self.inner
+            .put(&self.key(key).await?, parse(&value)?, ttl)
+            .await
     }
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> Result<bool> {
-        self.inner.add(&self.key(key).await?, parse(&value)?, ttl).await
+        self.inner
+            .add(&self.key(key).await?, parse(&value)?, ttl)
+            .await
     }
 
     async fn increment(&self, key: &str, by: i64) -> Result<Option<i64>> {
@@ -109,7 +122,9 @@ impl Store for TenantStore {
     }
 
     async fn increment_or_add(&self, key: &str, by: i64, ttl: Duration) -> Result<i64> {
-        self.inner.increment_or_add(&self.key(key).await?, by, ttl).await
+        self.inner
+            .increment_or_add(&self.key(key).await?, by, ttl)
+            .await
     }
 
     async fn forget(&self, key: &str) -> Result<bool> {
@@ -161,7 +176,11 @@ impl Store for TenantStore {
 /// The name of the store the `tenant` store wraps.
 #[must_use]
 pub fn inner_store_name(config: &crate::TenancyConfig, cache: &Cache) -> String {
-    config.cache.inner_store.clone().unwrap_or_else(|| cache.default.clone())
+    config
+        .cache
+        .inner_store
+        .clone()
+        .unwrap_or_else(|| cache.default.clone())
 }
 
 /// Define the `tenant` store in the cache configuration, unless the application already did.
@@ -204,7 +223,10 @@ pub fn tenant() -> Result<Repository> {
 /// Fails when the store can't be built.
 pub fn central() -> Result<Repository> {
     let config = laravel::config();
-    let tenancy = config.get::<crate::TenancyConfig>().cloned().unwrap_or_default();
+    let tenancy = config
+        .get::<crate::TenancyConfig>()
+        .cloned()
+        .unwrap_or_default();
     let name = tenancy
         .cache
         .central_store
@@ -220,7 +242,12 @@ pub fn central() -> Result<Repository> {
 /// Fails when the store can't be built or written.
 pub async fn bump_version(tenant: Option<&TenantId>) -> Result<i64> {
     let config = laravel::config();
-    let tenancy = config.get::<crate::TenancyConfig>().cloned().unwrap_or_default();
+    let tenancy = config
+        .get::<crate::TenancyConfig>()
+        .cloned()
+        .unwrap_or_default();
     let inner = laravel::cache::store(&inner_store_name(&tenancy, config.section::<Cache>()))?;
-    TenantStore::new(inner, tenancy.cache.prefix).bump(tenant).await
+    TenantStore::new(inner, tenancy.cache.prefix)
+        .bump(tenant)
+        .await
 }

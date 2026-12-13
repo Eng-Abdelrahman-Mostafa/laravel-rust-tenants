@@ -78,14 +78,18 @@ impl Tenant {
     /// Read a `data` key as `T`. Returns `None` when the key is missing or doesn't decode.
     #[must_use]
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        self.data.get(key).and_then(|value| serde_json::from_value(value.clone()).ok())
+        self.data
+            .get(key)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
     }
 
     /// Write a `data` key. A value that fails to serialize is stored as `null` rather than lost
     /// silently; serialization of plain data types never fails.
     pub fn set(&mut self, key: &str, value: impl Serialize) {
-        self.data
-            .insert(key.to_owned(), serde_json::to_value(value).unwrap_or(Value::Null));
+        self.data.insert(
+            key.to_owned(),
+            serde_json::to_value(value).unwrap_or(Value::Null),
+        );
     }
 
     /// Remove a `data` key, returning its old value.
@@ -96,7 +100,9 @@ impl Tenant {
     /// Read a custom column.
     #[must_use]
     pub fn column<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
-        self.columns.get(name).and_then(|value| serde_json::from_value(value.clone()).ok())
+        self.columns
+            .get(name)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
     }
 
     /// Write a custom column. The column must be declared in `declared` (the configured custom
@@ -105,14 +111,21 @@ impl Tenant {
     /// # Errors
     ///
     /// Returns [`TenancyError::Config`] when the column isn't declared.
-    pub fn set_column(&mut self, declared: &[String], name: &str, value: impl Serialize) -> Result<(), TenancyError> {
+    pub fn set_column(
+        &mut self,
+        declared: &[String],
+        name: &str,
+        value: impl Serialize,
+    ) -> Result<(), TenancyError> {
         if !declared.iter().any(|column| column == name) {
             return Err(TenancyError::Config(format!(
                 "`{name}` is not a declared tenant column; declare it in TenancyConfig::custom_columns or store it in `data`"
             )));
         }
-        self.columns
-            .insert(name.to_owned(), serde_json::to_value(value).unwrap_or(Value::Null));
+        self.columns.insert(
+            name.to_owned(),
+            serde_json::to_value(value).unwrap_or(Value::Null),
+        );
         Ok(())
     }
 
@@ -230,7 +243,9 @@ pub struct Domain {
 pub fn normalize_host(host: &str) -> String {
     let host = host.trim().trim_end_matches('.');
     let host = if host.starts_with('[') {
-        host.split(']').next().map_or(host, |h| h.trim_start_matches('['))
+        host.split(']')
+            .next()
+            .map_or(host, |h| h.trim_start_matches('['))
     } else {
         host.split(':').next().unwrap_or(host)
     };
@@ -257,8 +272,14 @@ mod tests {
     fn maintenance_toggles() {
         let mut tenant = Tenant::new(1);
         assert!(tenant.maintenance().is_none());
-        tenant.set_maintenance(Some(Maintenance { message: Some("Upgrading".into()), ..Default::default() }));
-        assert_eq!(tenant.maintenance().unwrap().message.as_deref(), Some("Upgrading"));
+        tenant.set_maintenance(Some(Maintenance {
+            message: Some("Upgrading".into()),
+            ..Default::default()
+        }));
+        assert_eq!(
+            tenant.maintenance().unwrap().message.as_deref(),
+            Some("Upgrading")
+        );
         tenant.set_maintenance(None);
         assert!(tenant.maintenance().is_none());
     }

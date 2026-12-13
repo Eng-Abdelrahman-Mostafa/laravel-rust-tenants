@@ -22,8 +22,15 @@ impl Bootstrapper for Recording {
 
     async fn bootstrap(&self, tenant: &Tenant, scope: &mut Scope) -> laravel::Result<()> {
         // The tenant is never current while bootstrappers run.
-        assert_eq!(tenancy::current_id(), None, "tenant active before bootstrap finished");
-        self.log.lock().unwrap().push(format!("+{}:{}", self.name, tenant.id));
+        assert_eq!(
+            tenancy::current_id(),
+            None,
+            "tenant active before bootstrap finished"
+        );
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("+{}:{}", self.name, tenant.id));
         if self.fail {
             return Err(laravel::Error::msg("boom"));
         }
@@ -32,7 +39,10 @@ impl Bootstrapper for Recording {
     }
 
     async fn revert(&self, tenant: &Tenant, _scope: &Scope) -> laravel::Result<()> {
-        self.log.lock().unwrap().push(format!("-{}:{}", self.name, tenant.id));
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("-{}:{}", self.name, tenant.id));
         Ok(())
     }
 }
@@ -58,9 +68,16 @@ async fn runs_bootstrappers_in_order_and_reverts_in_reverse() {
     let log = Log::default();
     let tenancy = tenancy(&log, None);
     assert_eq!(tenancy::current_id(), None);
-    let seen = tenancy.run(Tenant::new(1), async { tenancy::current_id() }).await.unwrap();
+    let seen = tenancy
+        .run(Tenant::new(1), async { tenancy::current_id() })
+        .await
+        .unwrap();
     assert_eq!(seen, Some(TenantId::Int(1)));
-    assert_eq!(tenancy::current_id(), None, "context restored after the scope");
+    assert_eq!(
+        tenancy::current_id(),
+        None,
+        "context restored after the scope"
+    );
     assert_eq!(take(&log), ["+a:1", "+b:1", "+c:1", "-c:1", "-b:1", "-a:1"]);
 }
 
@@ -95,7 +112,15 @@ async fn nested_scopes_restore_the_outer_tenant() {
         })
         .await
         .unwrap();
-    assert_eq!(seen, (Some(TenantId::Int(1)), Some(TenantId::Int(2)), None, Some(TenantId::Int(1))));
+    assert_eq!(
+        seen,
+        (
+            Some(TenantId::Int(1)),
+            Some(TenantId::Int(2)),
+            None,
+            Some(TenantId::Int(1))
+        )
+    );
     let log = take(&log);
     assert_eq!(log[..3], ["+a:1", "+b:1", "+c:1"]);
     assert_eq!(log[3..9], ["+a:2", "+b:2", "+c:2", "-c:2", "-b:2", "-a:2"]);
@@ -106,7 +131,10 @@ async fn nested_scopes_restore_the_outer_tenant() {
 async fn context_is_restored_after_an_error_in_the_scope() {
     let log = Log::default();
     let tenancy = tenancy(&log, None);
-    let output: Result<(), &str> = tenancy.run(Tenant::new(3), async { Err("failed") }).await.unwrap();
+    let output: Result<(), &str> = tenancy
+        .run(Tenant::new(3), async { Err("failed") })
+        .await
+        .unwrap();
     assert!(output.is_err());
     assert_eq!(tenancy::current_id(), None);
     assert_eq!(take(&log).len(), 6);
@@ -135,7 +163,11 @@ async fn cancelled_scopes_are_reverted() {
     let log = Log::default();
     let tenancy = tenancy(&log, None);
     let scope = tenancy.run(Tenant::new(5), tokio::time::sleep(Duration::from_secs(60)));
-    assert!(tokio::time::timeout(Duration::from_millis(20), scope).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), scope)
+            .await
+            .is_err()
+    );
     // The revert runs on a spawned task.
     for _ in 0..50 {
         if log.lock().unwrap().len() == 6 {
@@ -173,7 +205,9 @@ async fn scope_values_are_readable_inside_the_scope_only() {
     let log = Log::default();
     let tenancy = tenancy(&log, None);
     let value = tenancy
-        .run(Tenant::new(1), async { tenancy::scoped::<String>().map(|value| (*value).clone()) })
+        .run(Tenant::new(1), async {
+            tenancy::scoped::<String>().map(|value| (*value).clone())
+        })
         .await
         .unwrap();
     // The last bootstrapper inserted "c".
@@ -184,4 +218,29 @@ async fn scope_values_are_readable_inside_the_scope_only() {
 #[tokio::test]
 async fn require_fails_centrally() {
     assert!(tenancy::require().is_err());
+}
+
+#[tokio::test]
+async fn broadcast_channels_and_keys_fail_closed() {
+    let log = Log::default();
+    let tenancy = tenancy(&log, None);
+    // Central context: no tenant channel, and no channel is owned.
+    assert!(tenancy::broadcast::channel("orders").is_err());
+    assert!(!tenancy::broadcast::owns("7"));
+    assert_eq!(tenancy::rate_limit::key("login:1.2.3.4"), "central:login:1.2.3.4");
+
+    tenancy
+        .run(Tenant::new(7), async {
+            assert_eq!(tenancy::broadcast::channel("orders").unwrap(), "tenant.7.orders");
+            assert!(tenancy::broadcast::owns("7"));
+            assert!(!tenancy::broadcast::owns("8"));
+            assert!(!tenancy::broadcast::owns(""));
+            assert!(!tenancy::broadcast::owns("7.orders"));
+            assert!(tenancy::broadcast::owns_channel("private-tenant.7.orders.1"));
+            assert!(!tenancy::broadcast::owns_channel("private-tenant.8.orders.1"));
+            assert!(!tenancy::broadcast::owns_channel("private-orders.1"));
+            assert_eq!(tenancy::rate_limit::key("login:1.2.3.4"), "tenant:7:login:1.2.3.4");
+        })
+        .await
+        .unwrap();
 }

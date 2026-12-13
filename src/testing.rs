@@ -76,9 +76,14 @@ pub fn owner_pid(name: &str) -> Option<u32> {
     let rest = name.strip_prefix(PREFIX)?;
     let (_, run) = rest.rsplit_once('_')?;
     let (pid, random) = run.split_once('x')?;
-    let valid_random = random.len() == 6 && random.chars().all(|c| c.is_ascii_digit() || c.is_ascii_lowercase());
+    let valid_random = random.len() == 6
+        && random
+            .chars()
+            .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase());
     let valid_pid = !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit());
-    (valid_random && valid_pid).then(|| pid.parse().ok()).flatten()
+    (valid_random && valid_pid)
+        .then(|| pid.parse().ok())
+        .flatten()
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -124,7 +129,10 @@ pub async fn cleanup_leftovers(tenancy: &Tenancy) -> Result<Vec<String>> {
 /// # Errors
 ///
 /// Fails when refused or a migration fails.
-pub async fn fresh_central(tenancy: &Tenancy, migrations: &laravel::db::Migrations) -> Result<usize> {
+pub async fn fresh_central(
+    tenancy: &Tenancy,
+    migrations: &laravel::db::Migrations,
+) -> Result<usize> {
     let connection = tenancy.central_db()?;
     let config = laravel::config()
         .section::<laravel::config::database::Database>()
@@ -140,7 +148,9 @@ pub async fn fresh_central(tenancy: &Tenancy, migrations: &laravel::db::Migratio
             .unwrap_or_default()
             .to_owned(),
         #[cfg(feature = "postgres")]
-        laravel::config::database::Source::Postgres(options) => options.database.clone().unwrap_or_default(),
+        laravel::config::database::Source::Postgres(options) => {
+            options.database.clone().unwrap_or_default()
+        }
         #[allow(unreachable_patterns)]
         _ => String::new(),
     };
@@ -190,9 +200,10 @@ where
         .provision(Tenant::new(fresh_id(tenancy.config().id_kind)))
         .await?;
     let tenant = Arc::new(tenant);
-    let outcome = std::panic::AssertUnwindSafe(tenancy.run(Arc::clone(&tenant), test(Arc::clone(&tenant))))
-        .catch_unwind()
-        .await;
+    let outcome =
+        std::panic::AssertUnwindSafe(tenancy.run(Arc::clone(&tenant), test(Arc::clone(&tenant))))
+            .catch_unwind()
+            .await;
     teardown(tenancy, &tenant).await?;
     match outcome {
         Ok(result) => result,
@@ -211,8 +222,16 @@ pub async fn teardown(tenancy: &Tenancy, tenant: &Tenant) -> Result<()> {
     let admin = tenancy.admin();
     admin.close_pools(tenant);
     match tenancy.config().database.isolation {
-        Isolation::Database => admin.drop_database(&database::database_name(tenancy, tenant)?).await?,
-        Isolation::Schema => admin.drop_schema(&database::schema_name(tenancy, tenant)?).await?,
+        Isolation::Database => {
+            admin
+                .drop_database(&database::database_name(tenancy, tenant)?)
+                .await?
+        }
+        Isolation::Schema => {
+            admin
+                .drop_schema(&database::schema_name(tenancy, tenant)?)
+                .await?
+        }
         Isolation::RowLevelSecurity | Isolation::None => {}
     }
     tenancy.store().delete(tenant).await

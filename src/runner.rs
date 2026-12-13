@@ -45,7 +45,10 @@ pub struct Summary {
 
 impl Summary {
     fn count(&self, matches: impl Fn(&Status) -> bool) -> usize {
-        self.outcomes.iter().filter(|outcome| matches(&outcome.status)).count()
+        self.outcomes
+            .iter()
+            .filter(|outcome| matches(&outcome.status))
+            .count()
     }
 
     /// How many succeeded.
@@ -135,7 +138,12 @@ impl TenantRunner {
     ///
     /// `task` runs as is; wrap its body in [`Tenancy::run`] to enter the tenant (or use
     /// [`run_in_scope`](Self::run_in_scope)).
-    pub async fn run<F, Fut>(&self, tenants: Vec<Tenant>, task: F, mut on_done: impl FnMut(&Outcome)) -> Summary
+    pub async fn run<F, Fut>(
+        &self,
+        tenants: Vec<Tenant>,
+        task: F,
+        mut on_done: impl FnMut(&Outcome),
+    ) -> Summary
     where
         F: Fn(Tenant) -> Fut,
         Fut: Future<Output = Result<String>>,
@@ -181,7 +189,13 @@ impl TenantRunner {
     }
 
     /// Run `task` inside each tenant's scope.
-    pub async fn run_in_scope<F, Fut>(&self, tenancy: &Tenancy, tenants: Vec<Tenant>, task: F, on_done: impl FnMut(&Outcome)) -> Summary
+    pub async fn run_in_scope<F, Fut>(
+        &self,
+        tenancy: &Tenancy,
+        tenants: Vec<Tenant>,
+        task: F,
+        on_done: impl FnMut(&Outcome),
+    ) -> Summary
     where
         F: Fn(Arc<Tenant>) -> Fut,
         Fut: Future<Output = Result<String>>,
@@ -191,7 +205,11 @@ impl TenantRunner {
             tenants,
             |tenant| {
                 let tenant = Arc::new(tenant);
-                async move { tenancy.run(Arc::clone(&tenant), task(Arc::clone(&tenant))).await? }
+                async move {
+                    tenancy
+                        .run(Arc::clone(&tenant), task(Arc::clone(&tenant)))
+                        .await?
+                }
             },
             on_done,
         )
@@ -233,7 +251,10 @@ mod tests {
                 |_| {},
             )
             .await;
-        assert_eq!((summary.succeeded(), summary.failed(), summary.skipped()), (3, 2, 0));
+        assert_eq!(
+            (summary.succeeded(), summary.failed(), summary.skipped()),
+            (3, 2, 0)
+        );
         assert_eq!(summary.exit_code(), 1);
         let failed: Vec<_> = summary
             .outcomes
@@ -244,7 +265,11 @@ mod tests {
             })
             .collect();
         assert!(failed.iter().any(|message| message.contains("broken")));
-        assert!(failed.iter().any(|message| message.contains("panicked: exploded")));
+        assert!(
+            failed
+                .iter()
+                .any(|message| message.contains("panicked: exploded"))
+        );
     }
 
     #[tokio::test]
@@ -291,7 +316,10 @@ mod tests {
                 |_| {},
             )
             .await;
-        assert_eq!((summary.succeeded(), summary.failed(), summary.skipped()), (1, 1, 2));
+        assert_eq!(
+            (summary.succeeded(), summary.failed(), summary.skipped()),
+            (1, 1, 2)
+        );
         assert_eq!(summary.exit_code(), 1);
     }
 
@@ -299,7 +327,11 @@ mod tests {
     async fn reports_each_outcome_as_it_finishes() {
         let mut seen = Vec::new();
         TenantRunner::default()
-            .run(tenants(3), |_| async { Ok(String::new()) }, |outcome| seen.push(outcome.tenant_id.clone()))
+            .run(
+                tenants(3),
+                |_| async { Ok(String::new()) },
+                |outcome| seen.push(outcome.tenant_id.clone()),
+            )
             .await;
         assert_eq!(seen.len(), 3);
     }

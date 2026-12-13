@@ -20,7 +20,9 @@ pub const MAX_IDENTIFIER_LEN: usize = 63;
 /// Returns [`TenancyError::InvalidIdentifier`] when the name doesn't match.
 pub fn validate_identifier(name: &str) -> Result<&str, TenancyError> {
     let mut chars = name.chars();
-    let valid_start = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let valid_start = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
     let valid_rest = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if valid_start && valid_rest && name.len() <= MAX_IDENTIFIER_LEN {
         Ok(name)
@@ -101,7 +103,10 @@ impl Placeholders {
 
     /// `n` placeholders joined by `, `.
     pub fn list(&mut self, n: usize) -> String {
-        (0..n).map(|_| self.next_placeholder()).collect::<Vec<_>>().join(", ")
+        (0..n)
+            .map(|_| self.next_placeholder())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 

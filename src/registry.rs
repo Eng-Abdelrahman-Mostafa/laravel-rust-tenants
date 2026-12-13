@@ -89,7 +89,10 @@ impl ConnectionRegistry {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.inner.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Lease the connection `name`, registering it with `make()` if it isn't open. Opening may
@@ -99,7 +102,11 @@ impl ConnectionRegistry {
     ///
     /// With [`OnRegistryFull::Error`], fails when the registry is full and every open connection
     /// is leased.
-    pub fn acquire(&self, name: &str, make: impl FnOnce() -> ConnectionConfig) -> Result<Lease, TenancyError> {
+    pub fn acquire(
+        &self,
+        name: &str,
+        make: impl FnOnce() -> ConnectionConfig,
+    ) -> Result<Lease, TenancyError> {
         let mut evict = Vec::new();
         {
             let mut state = self.state();
@@ -124,7 +131,9 @@ impl ConnectionRegistry {
                         evict.push(victim);
                     }
                     None => match self.inner.on_full {
-                        OnRegistryFull::Error => return Err(TenancyError::RegistryFull(state.entries.len())),
+                        OnRegistryFull::Error => {
+                            return Err(TenancyError::RegistryFull(state.entries.len()));
+                        }
                         OnRegistryFull::Overflow => {
                             tracing::warn!(
                                 open = state.entries.len(),
@@ -136,7 +145,13 @@ impl ConnectionRegistry {
                     },
                 }
             }
-            state.entries.insert(name.to_owned(), Entry { last_used: tick, leases: 1 });
+            state.entries.insert(
+                name.to_owned(),
+                Entry {
+                    last_used: tick,
+                    leases: 1,
+                },
+            );
         }
         for victim in &evict {
             self.inner.backend.unregister(victim);
@@ -214,7 +229,10 @@ impl ConnectionRegistry {
     /// How many leases of `name` are alive.
     #[must_use]
     pub fn leases(&self, name: &str) -> usize {
-        self.state().entries.get(name).map_or(0, |entry| entry.leases)
+        self.state()
+            .entries
+            .get(name)
+            .map_or(0, |entry| entry.leases)
     }
 
     /// How many connections were evicted so far.
@@ -267,7 +285,10 @@ mod tests {
 
     fn registry(max: usize, on_full: OnRegistryFull) -> (ConnectionRegistry, Arc<Recorder>) {
         let recorder = Arc::new(Recorder::default());
-        (ConnectionRegistry::new(recorder.clone(), max, on_full), recorder)
+        (
+            ConnectionRegistry::new(recorder.clone(), max, on_full),
+            recorder,
+        )
     }
 
     #[test]
@@ -302,7 +323,11 @@ mod tests {
         let a = registry.acquire("a", config).unwrap();
         let b = registry.acquire("b", config).unwrap();
         let c = registry.acquire("c", config).unwrap();
-        assert_eq!(registry.open(), 3, "overflows instead of evicting leased pools");
+        assert_eq!(
+            registry.open(),
+            3,
+            "overflows instead of evicting leased pools"
+        );
         drop((a, b, c));
         drop(registry.acquire("d", config).unwrap());
         assert!(registry.open() <= 3);
@@ -313,7 +338,10 @@ mod tests {
     fn errors_when_full_and_configured_to() {
         let (registry, _) = registry(1, OnRegistryFull::Error);
         let _a = registry.acquire("a", config).unwrap();
-        assert!(matches!(registry.acquire("b", config), Err(TenancyError::RegistryFull(1))));
+        assert!(matches!(
+            registry.acquire("b", config),
+            Err(TenancyError::RegistryFull(1))
+        ));
     }
 
     #[test]

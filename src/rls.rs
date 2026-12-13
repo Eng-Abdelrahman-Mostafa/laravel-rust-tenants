@@ -92,7 +92,9 @@ impl Policy {
             format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
             format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"),
             format!("DROP POLICY IF EXISTS {name} ON {table}"),
-            format!("CREATE POLICY {name} ON {table} USING ({column} = {current}) WITH CHECK ({column} = {current})"),
+            format!(
+                "CREATE POLICY {name} ON {table} USING ({column} = {current}) WITH CHECK ({column} = {current})"
+            ),
             format!("ALTER TABLE {table} ALTER COLUMN {column} SET DEFAULT {current}"),
         ])
     }
@@ -123,7 +125,9 @@ impl Policy {
 /// Fails on another driver, an invalid name, or a failed statement.
 pub async fn enable(tx: &mut Transaction<'_>, policy: &Policy) -> Result<()> {
     if tx.driver() != laravel::db::Driver::Postgres {
-        return Err(crate::TenancyError::Unsupported("row-level security needs PostgreSQL".into()).into());
+        return Err(
+            crate::TenancyError::Unsupported("row-level security needs PostgreSQL".into()).into(),
+        );
     }
     for statement in policy.statements()? {
         tx.query(trusted(statement)).unprepared().await?;
@@ -151,15 +155,25 @@ mod tests {
     fn generates_a_fail_closed_policy() {
         let sql = Policy::new("notes").statements().unwrap();
         assert_eq!(sql[0], r#"ALTER TABLE "notes" ENABLE ROW LEVEL SECURITY"#);
-        assert!(sql[3].contains(r#"USING ("tenant_id" = NULLIF(current_setting('app.tenant_id', true), '')::bigint)"#));
+        assert!(sql[3].contains(
+            r#"USING ("tenant_id" = NULLIF(current_setting('app.tenant_id', true), '')::bigint)"#
+        ));
         assert!(sql[3].contains("WITH CHECK"));
-        let uuid = Policy::new("notes").id_kind(IdKind::Uuid).statements().unwrap();
+        let uuid = Policy::new("notes")
+            .id_kind(IdKind::Uuid)
+            .statements()
+            .unwrap();
         assert!(uuid[3].contains("::uuid"));
     }
 
     #[test]
     fn rejects_injection() {
         assert!(Policy::new("notes; drop table x").statements().is_err());
-        assert!(Policy::new("notes").setting("app.x'; --").statements().is_err());
+        assert!(
+            Policy::new("notes")
+                .setting("app.x'; --")
+                .statements()
+                .is_err()
+        );
     }
 }

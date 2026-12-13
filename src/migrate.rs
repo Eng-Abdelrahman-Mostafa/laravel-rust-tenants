@@ -55,9 +55,19 @@ impl std::fmt::Debug for TenantSchema {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantSchema")
             .field("migrations", &self.migrations.is_some())
-            .field("seeders", &self.seeders.iter().map(|(name, _)| name).collect::<Vec<_>>())
+            .field(
+                "seeders",
+                &self
+                    .seeders
+                    .iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>(),
+            )
             .field("downs", &self.downs.keys().collect::<Vec<_>>())
-            .field("hooks", &self.hooks.iter().map(|(name, _)| name).collect::<Vec<_>>())
+            .field(
+                "hooks",
+                &self.hooks.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -72,7 +82,11 @@ impl TenantSchema {
 
     /// Add a seeder; seeders run in the order they're added.
     #[must_use]
-    pub fn seeder(mut self, name: &str, seeder: impl Fn() -> BoxFuture<()> + Send + Sync + 'static) -> Self {
+    pub fn seeder(
+        mut self,
+        name: &str,
+        seeder: impl Fn() -> BoxFuture<()> + Send + Sync + 'static,
+    ) -> Self {
         self.seeders.push((name.to_owned(), Arc::new(seeder)));
         self
     }
@@ -80,14 +94,22 @@ impl TenantSchema {
     /// Add a provisioning hook, run by every [`Provisioner`](crate::provision::Provisioner) after
     /// the seeders, inside the new tenant's scope.
     #[must_use]
-    pub fn provision_hook(mut self, name: &str, hook: impl Fn(Arc<Tenant>) -> BoxFuture<()> + Send + Sync + 'static) -> Self {
+    pub fn provision_hook(
+        mut self,
+        name: &str,
+        hook: impl Fn(Arc<Tenant>) -> BoxFuture<()> + Send + Sync + 'static,
+    ) -> Self {
         self.hooks.push((name.to_owned(), Arc::new(hook)));
         self
     }
 
     /// Register the reverse of the migration `name` (its file name without `.rs`).
     #[must_use]
-    pub fn down(mut self, name: &str, down: impl Fn(Connection) -> BoxFuture<()> + Send + Sync + 'static) -> Self {
+    pub fn down(
+        mut self,
+        name: &str,
+        down: impl Fn(Connection) -> BoxFuture<()> + Send + Sync + 'static,
+    ) -> Self {
         self.downs.insert(name.to_owned(), Arc::new(down));
         self
     }
@@ -102,10 +124,12 @@ pub struct MigrationReport {
 
 impl Tenancy {
     fn tenant_migrations(&self) -> Result<Arc<Migrations>> {
-        self.schema()
-            .migrations
-            .clone()
-            .ok_or_else(|| TenancyError::Config("no tenant migrations: call TenancyBuilder::tenant_migrations".into()).into())
+        self.schema().migrations.clone().ok_or_else(|| {
+            TenancyError::Config(
+                "no tenant migrations: call TenancyBuilder::tenant_migrations".into(),
+            )
+            .into()
+        })
     }
 
     /// Whether tenant migrations run once on a shared database rather than per tenant.
@@ -124,7 +148,8 @@ impl Tenancy {
     /// Fails when a bootstrapper or a migration fails. Migrations that completed stay applied.
     pub async fn migrate(&self, tenant: impl Into<Arc<Tenant>>) -> Result<MigrationReport> {
         let migrations = self.tenant_migrations()?;
-        self.run(tenant, async move { migrate_default(&migrations).await }).await?
+        self.run(tenant, async move { migrate_default(&migrations).await })
+            .await?
     }
 
     /// Run the tenant migrations once on the central (shared) connection, for row-level security.
@@ -134,7 +159,8 @@ impl Tenancy {
     /// Fails when a migration fails.
     pub async fn migrate_shared(&self) -> Result<MigrationReport> {
         let migrations = self.tenant_migrations()?;
-        self.central(async move { migrate_default(&migrations).await }).await
+        self.central(async move { migrate_default(&migrations).await })
+            .await
     }
 
     /// Run the seeders inside `tenant`'s scope.
@@ -161,9 +187,17 @@ impl Tenancy {
     /// # Errors
     ///
     /// Fails when a down is missing or fails.
-    pub async fn rollback(&self, tenant: impl Into<Arc<Tenant>>, batches: usize) -> Result<MigrationReport> {
+    pub async fn rollback(
+        &self,
+        tenant: impl Into<Arc<Tenant>>,
+        batches: usize,
+    ) -> Result<MigrationReport> {
         let downs = self.schema().downs.clone();
-        self.run(tenant, async move { rollback_default(&downs, batches).await }).await?
+        self.run(
+            tenant,
+            async move { rollback_default(&downs, batches).await },
+        )
+        .await?
     }
 
     /// Roll back on the shared connection (row-level security).
@@ -173,7 +207,8 @@ impl Tenancy {
     /// Fails when a down is missing or fails.
     pub async fn rollback_shared(&self, batches: usize) -> Result<MigrationReport> {
         let downs = self.schema().downs.clone();
-        self.central(async move { rollback_default(&downs, batches).await }).await
+        self.central(async move { rollback_default(&downs, batches).await })
+            .await
     }
 }
 
@@ -188,7 +223,10 @@ async fn migrate_default(migrations: &Migrations) -> Result<MigrationReport> {
     Ok(MigrationReport { migrations: ran })
 }
 
-async fn rollback_default(downs: &HashMap<String, Down>, batches: usize) -> Result<MigrationReport> {
+async fn rollback_default(
+    downs: &HashMap<String, Down>,
+    batches: usize,
+) -> Result<MigrationReport> {
     let connection = laravel::db::manager().default_connection()?;
     let rows = connection
         .query("SELECT migration, batch FROM migrations ORDER BY batch DESC, migration DESC")
@@ -206,7 +244,10 @@ async fn rollback_default(downs: &HashMap<String, Down>, batches: usize) -> Resu
         .filter(|(_, batch)| targets.contains(batch))
         .map(|(name, _)| name)
         .collect();
-    let missing: Vec<&String> = selected.iter().filter(|name| !downs.contains_key(*name)).collect();
+    let missing: Vec<&String> = selected
+        .iter()
+        .filter(|name| !downs.contains_key(*name))
+        .collect();
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(|name| name.as_str()).collect();
         return Err(TenancyError::Refused(format!(

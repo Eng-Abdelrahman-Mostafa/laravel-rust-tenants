@@ -70,28 +70,53 @@ impl PurgePlan {
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
         let mut lines = vec![format!("Tenant {}", self.tenant.id)];
-        let domains: Vec<&str> = self.domains.iter().map(|domain| domain.domain.as_str()).collect();
+        let domains: Vec<&str> = self
+            .domains
+            .iter()
+            .map(|domain| domain.domain.as_str())
+            .collect();
         lines.push(format!(
             "Domains: {}",
-            if domains.is_empty() { "none".to_owned() } else { domains.join(", ") }
+            if domains.is_empty() {
+                "none".to_owned()
+            } else {
+                domains.join(", ")
+            }
         ));
         lines.push(match &self.database {
-            Some(Created::Database(name)) => format!("Database: {name}{}", missing(self.database_exists)),
-            Some(Created::Schema(name)) => format!("Schema: {name}{}", missing(self.database_exists)),
+            Some(Created::Database(name)) => {
+                format!("Database: {name}{}", missing(self.database_exists))
+            }
+            Some(Created::Schema(name)) => {
+                format!("Schema: {name}{}", missing(self.database_exists))
+            }
             None => "Database: shared (rows in shared tables are not deleted)".to_owned(),
         });
         lines.push(match &self.storage {
-            Some(StorageTarget::LocalRoot(root)) => format!("Files: {} ({})", root.display(), count(self.files)),
+            Some(StorageTarget::LocalRoot(root)) => {
+                format!("Files: {} ({})", root.display(), count(self.files))
+            }
             Some(StorageTarget::SharedBucket { bucket, prefix }) => {
                 format!("Files: s3://{bucket}/{prefix}/ ({})", count(self.files))
             }
             Some(StorageTarget::OwnBucket(bucket)) => {
-                format!("Files: every object in bucket {bucket} ({}; the bucket itself is kept)", count(self.files))
+                format!(
+                    "Files: every object in bucket {bucket} ({}; the bucket itself is kept)",
+                    count(self.files)
+                )
             }
             None => "Files: no storage configured".to_owned(),
         });
-        lines.extend(self.warnings.iter().map(|warning| format!("Warning: {warning}")));
-        lines.extend(self.refusals.iter().map(|refusal| format!("Refused: {refusal}")));
+        lines.extend(
+            self.warnings
+                .iter()
+                .map(|warning| format!("Warning: {warning}")),
+        );
+        lines.extend(
+            self.refusals
+                .iter()
+                .map(|refusal| format!("Refused: {refusal}")),
+        );
         lines
     }
 }
@@ -101,7 +126,10 @@ fn missing(exists: bool) -> &'static str {
 }
 
 fn count(files: Option<usize>) -> String {
-    files.map_or_else(|| "unknown file count".to_owned(), |files| format!("{files} files"))
+    files.map_or_else(
+        || "unknown file count".to_owned(),
+        |files| format!("{files} files"),
+    )
 }
 
 /// What a purge did.
@@ -161,30 +189,44 @@ pub async fn preview(tenancy: &Tenancy, tenant: &Tenant) -> Result<PurgePlan> {
             Ok(disk) => {
                 plan.files = disk.all_files("").await.ok().map(|files| files.len());
                 if plan.files.is_none() {
-                    plan.warnings.push("the tenant's files couldn't be listed".into());
+                    plan.warnings
+                        .push("the tenant's files couldn't be listed".into());
                 }
                 let target = disk.target().clone();
                 guard_storage(tenancy, tenant, &target, &mut plan.refusals).await?;
                 plan.storage = Some(target);
             }
-            Err(error) => plan.refusals.push(format!("the tenant's storage can't be resolved: {error}")),
+            Err(error) => plan
+                .refusals
+                .push(format!("the tenant's storage can't be resolved: {error}")),
         }
     }
     Ok(plan)
 }
 
-async fn guard_storage(tenancy: &Tenancy, tenant: &Tenant, target: &StorageTarget, refusals: &mut Vec<String>) -> Result<()> {
+async fn guard_storage(
+    tenancy: &Tenancy,
+    tenant: &Tenant,
+    target: &StorageTarget,
+    refusals: &mut Vec<String>,
+) -> Result<()> {
     let settings = &tenancy.config().storage;
     match target {
         StorageTarget::LocalRoot(root) => {
             let base = laravel::config().app.base_path.join(&settings.local_root);
             if !is_own_directory(root, &base) {
-                refusals.push(format!("{} isn't a tenant directory under {}", root.display(), base.display()));
+                refusals.push(format!(
+                    "{} isn't a tenant directory under {}",
+                    root.display(),
+                    base.display()
+                ));
             }
         }
         StorageTarget::SharedBucket { bucket, prefix } => {
             if prefix.trim_matches('/').is_empty() {
-                refusals.push(format!("the tenant has no prefix in the shared bucket {bucket}"));
+                refusals.push(format!(
+                    "the tenant has no prefix in the shared bucket {bucket}"
+                ));
             }
         }
         StorageTarget::OwnBucket(bucket) => {
@@ -222,7 +264,11 @@ fn is_own_directory(root: &Path, base: &Path) -> bool {
 /// purging again continues from there.
 pub async fn purge(tenancy: &Tenancy, plan: &PurgePlan, confirmation: &str) -> Result<PurgeReport> {
     if !plan.allowed() {
-        return Err(TenancyError::Refused(format!("the purge is refused: {}", plan.refusals.join("; "))).into());
+        return Err(TenancyError::Refused(format!(
+            "the purge is refused: {}",
+            plan.refusals.join("; ")
+        ))
+        .into());
     }
     if confirmation.trim() != plan.confirmation() {
         return Err(TenancyError::Refused(format!(
@@ -235,12 +281,17 @@ pub async fn purge(tenancy: &Tenancy, plan: &PurgePlan, confirmation: &str) -> R
     let tenant = store.find_or_fail(&plan.tenant.id).await?;
     let mut report = PurgeReport::default();
 
-    events::dispatch(events::TenantDeleting { tenant: tenant.clone() }).await?;
+    events::dispatch(events::TenantDeleting {
+        tenant: tenant.clone(),
+    })
+    .await?;
     report.steps.push("TenantDeleting dispatched".into());
 
     for domain in store.domains(&tenant.id).await? {
         store.remove_domain(&domain.domain).await?;
-        report.steps.push(format!("removed domain {}", domain.domain));
+        report
+            .steps
+            .push(format!("removed domain {}", domain.domain));
     }
 
     crate::cache::bump_version(Some(&tenant.id)).await?;
@@ -249,7 +300,10 @@ pub async fn purge(tenancy: &Tenancy, plan: &PurgePlan, confirmation: &str) -> R
     if let Some(planned) = &plan.storage {
         let disk = TenantDisk::for_tenant(tenancy, &tenant)?;
         if disk.target() != planned {
-            return Err(TenancyError::Refused("the tenant's storage changed since the preview".into()).into());
+            return Err(TenancyError::Refused(
+                "the tenant's storage changed since the preview".into(),
+            )
+            .into());
         }
         let deleted = disk.delete_everything().await?;
         report.steps.push(format!("deleted {deleted} files"));
@@ -284,6 +338,9 @@ mod tests {
         assert!(is_own_directory(Path::new("/app/storage/tenants/7"), base));
         assert!(!is_own_directory(base, base));
         assert!(!is_own_directory(Path::new("/app/storage"), base));
-        assert!(!is_own_directory(Path::new("/app/storage/tenants/7/x"), base));
+        assert!(!is_own_directory(
+            Path::new("/app/storage/tenants/7/x"),
+            base
+        ));
     }
 }

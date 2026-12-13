@@ -23,14 +23,16 @@ use crate::tenancy::Tenancy;
 /// Fails when the name isn't a valid identifier.
 pub fn database_name(tenancy: &Tenancy, tenant: &Tenant) -> Result<String, TenancyError> {
     let settings = &tenancy.config().database;
-    let name = tenant.get::<String>(keys::DATABASE_NAME).unwrap_or_else(|| {
-        format!(
-            "{}{}{}",
-            settings.database_prefix,
-            tenant.id.as_identifier_fragment(),
-            settings.database_suffix
-        )
-    });
+    let name = tenant
+        .get::<String>(keys::DATABASE_NAME)
+        .unwrap_or_else(|| {
+            format!(
+                "{}{}{}",
+                settings.database_prefix,
+                tenant.id.as_identifier_fragment(),
+                settings.database_suffix
+            )
+        });
     validate_identifier(&name)?;
     Ok(name)
 }
@@ -59,7 +61,10 @@ pub fn schema_name(tenancy: &Tenancy, tenant: &Tenant) -> Result<String, Tenancy
 /// # Errors
 ///
 /// Fails when the connection isn't defined in the database configuration.
-pub fn template_config(tenancy: &Tenancy, template: Option<&str>) -> Result<ConnectionConfig, TenancyError> {
+pub fn template_config(
+    tenancy: &Tenancy,
+    template: Option<&str>,
+) -> Result<ConnectionConfig, TenancyError> {
     let name = template
         .map(str::to_owned)
         .or_else(|| tenancy.config().database.template_connection.clone())
@@ -69,7 +74,9 @@ pub fn template_config(tenancy: &Tenancy, template: Option<&str>) -> Result<Conn
         .connections
         .get(&name)
         .cloned()
-        .ok_or_else(|| TenancyError::Config(format!("the template connection `{name}` isn't defined")))
+        .ok_or_else(|| {
+            TenancyError::Config(format!("the template connection `{name}` isn't defined"))
+        })
 }
 
 /// Which SQL dialect a connection config speaks, from its source.
@@ -91,12 +98,18 @@ pub enum Dialect {
 pub fn dialect(config: &ConnectionConfig) -> Result<Dialect, TenancyError> {
     match &config.source {
         Source::Url(url) => {
-            let scheme = url.split(':').next().unwrap_or_default().to_ascii_lowercase();
+            let scheme = url
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             match scheme.as_str() {
                 "postgres" | "postgresql" => Ok(Dialect::Postgres),
                 "mysql" | "mariadb" => Ok(Dialect::MySql),
                 "sqlite" => Ok(Dialect::Sqlite),
-                other => Err(TenancyError::Unsupported(format!("database URL scheme `{other}`"))),
+                other => Err(TenancyError::Unsupported(format!(
+                    "database URL scheme `{other}`"
+                ))),
             }
         }
         #[cfg(feature = "postgres")]
@@ -115,7 +128,10 @@ pub fn dialect(config: &ConnectionConfig) -> Result<Dialect, TenancyError> {
 /// # Errors
 ///
 /// Fails for in-memory SQLite and unparsable URLs.
-pub fn with_database(mut config: ConnectionConfig, database: &str) -> Result<ConnectionConfig, TenancyError> {
+pub fn with_database(
+    mut config: ConnectionConfig,
+    database: &str,
+) -> Result<ConnectionConfig, TenancyError> {
     validate_identifier(database)?;
     config.source = match config.source {
         Source::Url(url) => Source::Url(replace_url_database(&url, database)?),
@@ -128,9 +144,15 @@ pub fn with_database(mut config: ConnectionConfig, database: &str) -> Result<Con
         #[cfg(feature = "sqlite")]
         Source::Sqlite(mut options) => {
             if options.in_memory {
-                return Err(TenancyError::Unsupported("database-per-tenant on in-memory SQLite".into()));
+                return Err(TenancyError::Unsupported(
+                    "database-per-tenant on in-memory SQLite".into(),
+                ));
             }
-            let parent = options.filename.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+            let parent = options
+                .filename
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_default();
             options.filename = parent.join(format!("{database}.sqlite"));
             options.create_if_missing = true;
             Source::Sqlite(options)
@@ -156,11 +178,17 @@ pub fn replace_url_database(url: &str, database: &str) -> Result<String, Tenancy
         Some(query) => format!("{base}?{query}"),
         None => base,
     };
-    let scheme = base.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    let scheme = base
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     if scheme == "sqlite" {
         let path = base.trim_start_matches("sqlite:").trim_start_matches("//");
         if path.is_empty() || path.contains(":memory:") {
-            return Err(TenancyError::Unsupported("database-per-tenant on in-memory SQLite".into()));
+            return Err(TenancyError::Unsupported(
+                "database-per-tenant on in-memory SQLite".into(),
+            ));
         }
         let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
         let file = if directory.is_empty() {
@@ -170,11 +198,16 @@ pub fn replace_url_database(url: &str, database: &str) -> Result<String, Tenancy
         };
         let mut query = query.map(str::to_owned).unwrap_or_default();
         if !query.contains("mode=") {
-            query = if query.is_empty() { "mode=rwc".into() } else { format!("{query}&mode=rwc") };
+            query = if query.is_empty() {
+                "mode=rwc".into()
+            } else {
+                format!("{query}&mode=rwc")
+            };
         }
         return Ok(format!("sqlite://{file}?{query}"));
     }
-    let mut parsed = url::Url::parse(base).map_err(|_| TenancyError::Config("the template database URL can't be parsed".into()))?;
+    let mut parsed = url::Url::parse(base)
+        .map_err(|_| TenancyError::Config("the template database URL can't be parsed".into()))?;
     parsed.set_path(&format!("/{database}"));
     Ok(with_query(parsed.to_string()))
 }
@@ -210,7 +243,11 @@ pub fn rls_connection_name(tenant: &Tenant) -> String {
 /// # Errors
 ///
 /// Fails when the template is missing or the name is invalid.
-pub fn database_connection_config(tenancy: &Tenancy, tenant: &Tenant, template: Option<&str>) -> Result<ConnectionConfig, TenancyError> {
+pub fn database_connection_config(
+    tenancy: &Tenancy,
+    tenant: &Tenant,
+    template: Option<&str>,
+) -> Result<ConnectionConfig, TenancyError> {
     let name = database_name(tenancy, tenant)?;
     let config = with_database(template_config(tenancy, template)?, &name)?;
     Ok(pool_config(tenancy, config))
@@ -234,7 +271,10 @@ pub fn schema_connection_config(
             "schema-per-tenant needs PostgreSQL; on MySQL a schema is a database, use DatabasePerTenant".into(),
         ));
     }
-    let mut path = vec![quote_identifier(laravel::db::Driver::Postgres, &schema_name(tenancy, tenant)?)?];
+    let mut path = vec![quote_identifier(
+        laravel::db::Driver::Postgres,
+        &schema_name(tenancy, tenant)?,
+    )?];
     for schema in shared {
         path.push(quote_identifier(laravel::db::Driver::Postgres, schema)?);
     }
@@ -248,14 +288,22 @@ pub fn schema_connection_config(
 /// # Errors
 ///
 /// Fails when the template isn't PostgreSQL, or the setting or id has unsafe characters.
-pub fn rls_connection_config(tenancy: &Tenancy, tenant: &Tenant, template: Option<&str>) -> Result<ConnectionConfig, TenancyError> {
+pub fn rls_connection_config(
+    tenancy: &Tenancy,
+    tenant: &Tenant,
+    template: Option<&str>,
+) -> Result<ConnectionConfig, TenancyError> {
     let config = template_config(tenancy, template)?;
     if dialect(&config)? != Dialect::Postgres {
-        return Err(TenancyError::Unsupported("row-level security needs PostgreSQL".into()));
+        return Err(TenancyError::Unsupported(
+            "row-level security needs PostgreSQL".into(),
+        ));
     }
     let setting = quote_literal(validate_setting(&tenancy.config().database.rls_setting)?)?;
     let id = quote_literal(&tenant.id.to_string())?;
-    let config = config.initialize(trusted(format!("SELECT set_config({setting}, {id}, false)")));
+    let config = config.initialize(trusted(format!(
+        "SELECT set_config({setting}, {id}, false)"
+    )));
     Ok(pool_config(tenancy, config))
 }
 
@@ -267,13 +315,18 @@ pub fn rls_connection_config(tenancy: &Tenancy, tenant: &Tenant, template: Optio
 pub fn validate_setting(setting: &str) -> Result<&str, TenancyError> {
     let valid = setting.split_once('.').is_some_and(|(namespace, name)| {
         [namespace, name].iter().all(|part| {
-            !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
         })
     });
     if valid {
         Ok(setting)
     } else {
-        Err(TenancyError::Config(format!("`{setting}` is not a valid custom setting name")))
+        Err(TenancyError::Config(format!(
+            "`{setting}` is not a valid custom setting name"
+        )))
     }
 }
 
@@ -364,7 +417,8 @@ impl Bootstrapper for SchemaPerTenant {
 
     async fn bootstrap(&self, tenant: &Tenant, scope: &mut Scope) -> Result<()> {
         let tenancy = scope.tenancy().clone();
-        let config = schema_connection_config(&tenancy, tenant, self.template.as_deref(), &self.shared)?;
+        let config =
+            schema_connection_config(&tenancy, tenant, self.template.as_deref(), &self.shared)?;
         let name = schema_connection_name(tenant);
         let lease = tenancy.registry().acquire(&name, || config)?;
         scope.insert(lease);
@@ -459,7 +513,11 @@ mod tests {
     #[test]
     fn replaces_the_database_in_urls() {
         assert_eq!(
-            replace_url_database("postgres://u:p@localhost:5432/central?sslmode=disable", "tenant_1").unwrap(),
+            replace_url_database(
+                "postgres://u:p@localhost:5432/central?sslmode=disable",
+                "tenant_1"
+            )
+            .unwrap(),
             "postgres://u:p@localhost:5432/tenant_1?sslmode=disable"
         );
         assert_eq!(
@@ -467,7 +525,8 @@ mod tests {
             "mysql://root@db/tenant_acme"
         );
         assert_eq!(
-            replace_url_database("sqlite://storage/app/database.sqlite?mode=rwc", "tenant_1").unwrap(),
+            replace_url_database("sqlite://storage/app/database.sqlite?mode=rwc", "tenant_1")
+                .unwrap(),
             "sqlite://storage/app/tenant_1.sqlite?mode=rwc"
         );
         assert!(replace_url_database("sqlite::memory:", "t").is_err());

@@ -74,8 +74,12 @@ impl DatabaseAdmin {
                 let connection = self.admin_connection()?;
                 let mut statement = Statement::new(connection.driver());
                 match connection.driver() {
-                    Driver::Postgres => statement.push("SELECT 1 AS found FROM pg_database WHERE datname = "),
-                    _ => statement.push("SELECT 1 AS found FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = "),
+                    Driver::Postgres => {
+                        statement.push("SELECT 1 AS found FROM pg_database WHERE datname = ")
+                    }
+                    _ => statement.push(
+                        "SELECT 1 AS found FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ",
+                    ),
                 };
                 statement.bind(val(name.to_owned()));
                 Ok(statement.query(&connection).select_one().await?.is_some())
@@ -94,7 +98,9 @@ impl DatabaseAdmin {
             Dialect::Sqlite => {
                 let path = self.sqlite_path(name)?;
                 if path.exists() {
-                    return Err(TenancyError::Refused(format!("database `{name}` already exists")).into());
+                    return Err(
+                        TenancyError::Refused(format!("database `{name}` already exists")).into(),
+                    );
                 }
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(laravel::Error::from)?;
@@ -153,7 +159,10 @@ impl DatabaseAdmin {
         match self.dialect()? {
             Dialect::Sqlite => {
                 let directory = self.sqlite_path("probe")?;
-                let directory = directory.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                let directory = directory
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default();
                 let mut names = Vec::new();
                 if let Ok(entries) = std::fs::read_dir(directory) {
                     for entry in entries.flatten() {
@@ -210,7 +219,10 @@ impl DatabaseAdmin {
     pub async fn create_schema(&self, name: &str) -> Result<()> {
         let connection = self.schema_connection()?;
         let quoted = quote_identifier(Driver::Postgres, name)?;
-        connection.query(trusted(format!("CREATE SCHEMA {quoted}"))).unprepared().await?;
+        connection
+            .query(trusted(format!("CREATE SCHEMA {quoted}")))
+            .unprepared()
+            .await?;
         Ok(())
     }
 

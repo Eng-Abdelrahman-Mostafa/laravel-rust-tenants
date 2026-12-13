@@ -82,7 +82,8 @@ impl RequestInfo {
     /// Add a header.
     #[must_use]
     pub fn header(mut self, name: &str, value: &str) -> Self {
-        self.headers.insert(name.to_ascii_lowercase(), value.to_owned());
+        self.headers
+            .insert(name.to_ascii_lowercase(), value.to_owned());
         self
     }
 
@@ -171,7 +172,8 @@ impl MemorySource {
     #[must_use]
     pub fn with(mut self, tenant: Tenant, domains: &[&str]) -> Self {
         for domain in domains {
-            self.domains.insert(normalize_host(domain), tenant.id.clone());
+            self.domains
+                .insert(normalize_host(domain), tenant.id.clone());
         }
         self.tenants.insert(tenant.id.clone(), tenant);
         self
@@ -185,7 +187,9 @@ impl TenantSource for MemorySource {
     }
 
     fn is_central_host(&self, host: &str) -> bool {
-        self.central.iter().any(|central| normalize_host(central) == normalize_host(host))
+        self.central
+            .iter()
+            .any(|central| normalize_host(central) == normalize_host(host))
     }
 
     async fn by_id(&self, id: &TenantId) -> Result<Option<Tenant>> {
@@ -237,7 +241,11 @@ pub trait Resolver: Send + Sync + 'static {
     /// # Errors
     ///
     /// Database errors. A missing tenant is `Ok(Resolution::NotFound)`, not an error.
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution>;
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution>;
 
     /// A key under which [`Cached`] may remember this request's result, or `None` to never cache.
     /// Keys are `host:<host>`, `id:<id>` or `lookup:<source>:<external id>` so store changes can
@@ -258,7 +266,11 @@ impl Resolver for DomainResolver {
         "domain"
     }
 
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution> {
         let host = request.host();
         if host.is_empty() || source.is_central_host(&host) {
             return Ok(Resolution::Skip);
@@ -284,7 +296,10 @@ impl SubdomainResolver {
     #[must_use]
     pub fn new<I: IntoIterator<Item = S>, S: AsRef<str>>(base_domains: I) -> Self {
         Self {
-            base_domains: base_domains.into_iter().map(|domain| normalize_host(domain.as_ref())).collect(),
+            base_domains: base_domains
+                .into_iter()
+                .map(|domain| normalize_host(domain.as_ref()))
+                .collect(),
         }
     }
 
@@ -303,7 +318,11 @@ impl Resolver for SubdomainResolver {
         "subdomain"
     }
 
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution> {
         let host = request.host();
         if source.is_central_host(&host) {
             return Ok(Resolution::Skip);
@@ -371,7 +390,11 @@ impl Resolver for PathResolver {
         "path"
     }
 
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution> {
         match self.raw(request) {
             Some(raw) => by_raw_id(source, &raw).await,
             None => Ok(Resolution::Skip),
@@ -422,15 +445,24 @@ impl Resolver for HeaderResolver {
         "header"
     }
 
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
-        match request.header(&self.header).filter(|value| !value.trim().is_empty()) {
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution> {
+        match request
+            .header(&self.header)
+            .filter(|value| !value.trim().is_empty())
+        {
             Some(raw) => by_raw_id(source, raw.trim()).await,
             None => Ok(Resolution::Skip),
         }
     }
 
     fn cache_key(&self, request: &dyn RequestView) -> Option<String> {
-        request.header(&self.header).map(|raw| format!("id:{}", raw.trim()))
+        request
+            .header(&self.header)
+            .map(|raw| format!("id:{}", raw.trim()))
     }
 }
 
@@ -443,7 +475,9 @@ pub struct QueryResolver {
 
 impl Default for QueryResolver {
     fn default() -> Self {
-        Self { param: "tenant".into() }
+        Self {
+            param: "tenant".into(),
+        }
     }
 }
 
@@ -457,7 +491,9 @@ impl QueryResolver {
     /// Read another parameter.
     #[must_use]
     pub fn param(name: &str) -> Self {
-        Self { param: name.to_owned() }
+        Self {
+            param: name.to_owned(),
+        }
     }
 }
 
@@ -467,7 +503,11 @@ impl Resolver for QueryResolver {
         "query"
     }
 
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution> {
         match request.query(&self.param).filter(|value| !value.is_empty()) {
             Some(raw) => by_raw_id(source, &raw).await,
             None => Ok(Resolution::Skip),
@@ -490,7 +530,9 @@ pub struct SignedStateResolver {
 
 impl std::fmt::Debug for SignedStateResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SignedStateResolver").field("param", &self.param).finish_non_exhaustive()
+        f.debug_struct("SignedStateResolver")
+            .field("param", &self.param)
+            .finish_non_exhaustive()
     }
 }
 
@@ -516,9 +558,17 @@ impl SignedStateResolver {
     /// # Errors
     ///
     /// Fails when the key is too short.
-    pub fn state(&self, tenant: &TenantId, ttl: Duration, extra: Map<String, Value>) -> Result<String> {
+    pub fn state(
+        &self,
+        tenant: &TenantId,
+        ttl: Duration,
+        extra: Map<String, Value>,
+    ) -> Result<String> {
         let mut claims = extra;
-        claims.insert("tenant".into(), serde_json::to_value(tenant).unwrap_or(Value::Null));
+        claims.insert(
+            "tenant".into(),
+            serde_json::to_value(tenant).unwrap_or(Value::Null),
+        );
         Ok(crate::signing::sign(&self.key, claims, ttl)?)
     }
 
@@ -538,14 +588,22 @@ impl Resolver for SignedStateResolver {
         "signed_state"
     }
 
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution> {
         let Some(state) = request.query(&self.param) else {
             return Ok(Resolution::Skip);
         };
         let Ok(claims) = crate::signing::verify(&self.key, &state) else {
             return Ok(Resolution::NotFound);
         };
-        match claims.get("tenant").cloned().map(serde_json::from_value::<TenantId>) {
+        match claims
+            .get("tenant")
+            .cloned()
+            .map(serde_json::from_value::<TenantId>)
+        {
             Some(Ok(id)) => Ok(Resolution::from_option(source.by_id(&id).await?)),
             _ => Ok(Resolution::NotFound),
         }
@@ -569,14 +627,19 @@ pub struct LookupResolver {
 
 impl std::fmt::Debug for LookupResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LookupResolver").field("source", &self.source).finish_non_exhaustive()
+        f.debug_struct("LookupResolver")
+            .field("source", &self.source)
+            .finish_non_exhaustive()
     }
 }
 
 impl LookupResolver {
     /// Map ids of `source` taken from the request by `extract`.
     #[must_use]
-    pub fn new(source: &str, extract: impl Fn(&dyn RequestView) -> Option<String> + Send + Sync + 'static) -> Self {
+    pub fn new(
+        source: &str,
+        extract: impl Fn(&dyn RequestView) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             source: source.to_owned(),
             extract: Arc::new(extract),
@@ -597,15 +660,22 @@ impl Resolver for LookupResolver {
         "lookup"
     }
 
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution> {
         match (self.extract)(request) {
-            Some(external_id) => Ok(Resolution::from_option(source.by_lookup(&self.source, &external_id).await?)),
+            Some(external_id) => Ok(Resolution::from_option(
+                source.by_lookup(&self.source, &external_id).await?,
+            )),
             None => Ok(Resolution::Skip),
         }
     }
 
     fn cache_key(&self, request: &dyn RequestView) -> Option<String> {
-        (self.extract)(request).map(|external_id| crate::store::lookup_key(&self.source, &external_id))
+        (self.extract)(request)
+            .map(|external_id| crate::store::lookup_key(&self.source, &external_id))
     }
 }
 
@@ -618,7 +688,9 @@ pub struct Chain {
 
 impl std::fmt::Debug for Chain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.resolvers.iter().map(|r| r.name())).finish()
+        f.debug_list()
+            .entries(self.resolvers.iter().map(|r| r.name()))
+            .finish()
     }
 }
 
@@ -643,7 +715,11 @@ impl Resolver for Chain {
         "chain"
     }
 
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution> {
         let mut outcome = Resolution::Skip;
         for resolver in &self.resolvers {
             match resolver.resolve(request, source).await? {
@@ -730,7 +806,10 @@ pub struct Cached<R> {
 
 impl<R: std::fmt::Debug> std::fmt::Debug for Cached<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Cached").field("inner", &self.inner).field("ttl", &self.ttl).finish_non_exhaustive()
+        f.debug_struct("Cached")
+            .field("inner", &self.inner)
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
     }
 }
 
@@ -770,7 +849,11 @@ impl<R: Resolver> Resolver for Cached<R> {
         self.inner.name()
     }
 
-    async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
+    async fn resolve(
+        &self,
+        request: &dyn RequestView,
+        source: &dyn TenantSource,
+    ) -> Result<Resolution> {
         let Some(key) = self.inner.cache_key(request) else {
             return self.inner.resolve(request, source).await;
         };
@@ -785,7 +868,11 @@ impl<R: Resolver> Resolver for Cached<R> {
             Resolution::NotFound => None,
             Resolution::Skip => return Ok(resolution),
         };
-        let ttl = if tenant.is_some() { self.ttl } else { self.miss_ttl };
+        let ttl = if tenant.is_some() {
+            self.ttl
+        } else {
+            self.miss_ttl
+        };
         self.cache.entries().insert(
             key,
             Entry {
@@ -814,7 +901,9 @@ mod tests {
         }
         .with(Tenant::new(1), &["acme.test", "acme"])
         .with(Tenant::new(2), &["globex.example.com"]);
-        source.lookups.insert(("stripe".into(), "acct_9".into()), TenantId::Int(2));
+        source
+            .lookups
+            .insert(("stripe".into(), "acct_9".into()), TenantId::Int(2));
         source
     }
 
@@ -828,56 +917,164 @@ mod tests {
 
     #[tokio::test]
     async fn domain() {
-        assert_eq!(resolve(&DomainResolver, RequestInfo::new("ACME.test:443", "/")).await, found(1));
-        assert_eq!(resolve(&DomainResolver, RequestInfo::new("nope.test", "/")).await, Resolution::NotFound);
-        assert_eq!(resolve(&DomainResolver, RequestInfo::new("example.com", "/")).await, Resolution::Skip);
+        assert_eq!(
+            resolve(&DomainResolver, RequestInfo::new("ACME.test:443", "/")).await,
+            found(1)
+        );
+        assert_eq!(
+            resolve(&DomainResolver, RequestInfo::new("nope.test", "/")).await,
+            Resolution::NotFound
+        );
+        assert_eq!(
+            resolve(&DomainResolver, RequestInfo::new("example.com", "/")).await,
+            Resolution::Skip
+        );
     }
 
     #[tokio::test]
     async fn subdomain() {
         let resolver = SubdomainResolver::new(["example.com"]);
-        assert_eq!(resolve(&resolver, RequestInfo::new("acme.example.com", "/")).await, found(1));
-        assert_eq!(resolve(&resolver, RequestInfo::new("globex.example.com", "/")).await, found(2));
-        assert_eq!(resolve(&resolver, RequestInfo::new("a.b.example.com", "/")).await, Resolution::NotFound);
-        assert_eq!(resolve(&resolver, RequestInfo::new("example.com", "/")).await, Resolution::Skip);
-        assert_eq!(resolve(&resolver, RequestInfo::new("other.org", "/")).await, Resolution::Skip);
+        assert_eq!(
+            resolve(&resolver, RequestInfo::new("acme.example.com", "/")).await,
+            found(1)
+        );
+        assert_eq!(
+            resolve(&resolver, RequestInfo::new("globex.example.com", "/")).await,
+            found(2)
+        );
+        assert_eq!(
+            resolve(&resolver, RequestInfo::new("a.b.example.com", "/")).await,
+            Resolution::NotFound
+        );
+        assert_eq!(
+            resolve(&resolver, RequestInfo::new("example.com", "/")).await,
+            Resolution::Skip
+        );
+        assert_eq!(
+            resolve(&resolver, RequestInfo::new("other.org", "/")).await,
+            Resolution::Skip
+        );
     }
 
     #[tokio::test]
     async fn path_header_and_query() {
-        assert_eq!(resolve(&PathResolver::new(), RequestInfo::new("x", "/2/dashboard")).await, found(2));
-        assert_eq!(resolve(&PathResolver::new(), RequestInfo::new("x", "/abc")).await, Resolution::NotFound);
-        assert_eq!(resolve(&PathResolver::new(), RequestInfo::new("x", "/")).await, Resolution::Skip);
-        assert_eq!(resolve(&PathResolver::new().segment(1), RequestInfo::new("x", "/t/1")).await, found(1));
-        assert_eq!(resolve(&HeaderResolver::new(), RequestInfo::new("x", "/").header("X-Tenant-Id", "1")).await, found(1));
-        assert_eq!(resolve(&HeaderResolver::new(), RequestInfo::new("x", "/")).await, Resolution::Skip);
-        assert_eq!(resolve(&QueryResolver::new(), RequestInfo::new("x", "/").query("tenant", "9")).await, Resolution::NotFound);
+        assert_eq!(
+            resolve(&PathResolver::new(), RequestInfo::new("x", "/2/dashboard")).await,
+            found(2)
+        );
+        assert_eq!(
+            resolve(&PathResolver::new(), RequestInfo::new("x", "/abc")).await,
+            Resolution::NotFound
+        );
+        assert_eq!(
+            resolve(&PathResolver::new(), RequestInfo::new("x", "/")).await,
+            Resolution::Skip
+        );
+        assert_eq!(
+            resolve(
+                &PathResolver::new().segment(1),
+                RequestInfo::new("x", "/t/1")
+            )
+            .await,
+            found(1)
+        );
+        assert_eq!(
+            resolve(
+                &HeaderResolver::new(),
+                RequestInfo::new("x", "/").header("X-Tenant-Id", "1")
+            )
+            .await,
+            found(1)
+        );
+        assert_eq!(
+            resolve(&HeaderResolver::new(), RequestInfo::new("x", "/")).await,
+            Resolution::Skip
+        );
+        assert_eq!(
+            resolve(
+                &QueryResolver::new(),
+                RequestInfo::new("x", "/").query("tenant", "9")
+            )
+            .await,
+            Resolution::NotFound
+        );
     }
 
     #[tokio::test]
     async fn signed_state() {
         let resolver = SignedStateResolver::new(b"0123456789abcdef0123456789abcdef".to_vec());
-        let state = resolver.state(&TenantId::Int(2), Duration::from_secs(60), Map::new()).unwrap();
-        assert_eq!(resolve(&resolver, RequestInfo::new("x", "/").query("state", &state)).await, found(2));
+        let state = resolver
+            .state(&TenantId::Int(2), Duration::from_secs(60), Map::new())
+            .unwrap();
+        assert_eq!(
+            resolve(&resolver, RequestInfo::new("x", "/").query("state", &state)).await,
+            found(2)
+        );
         let forged = format!("{state}x");
-        assert_eq!(resolve(&resolver, RequestInfo::new("x", "/").query("state", &forged)).await, Resolution::NotFound);
-        assert_eq!(resolve(&resolver, RequestInfo::new("x", "/")).await, Resolution::Skip);
+        assert_eq!(
+            resolve(
+                &resolver,
+                RequestInfo::new("x", "/").query("state", &forged)
+            )
+            .await,
+            Resolution::NotFound
+        );
+        assert_eq!(
+            resolve(&resolver, RequestInfo::new("x", "/")).await,
+            Resolution::Skip
+        );
     }
 
     #[tokio::test]
     async fn lookup() {
         let resolver = LookupResolver::header("stripe", "Stripe-Account");
-        assert_eq!(resolve(&resolver, RequestInfo::new("x", "/").header("stripe-account", "acct_9")).await, found(2));
-        assert_eq!(resolve(&resolver, RequestInfo::new("x", "/").header("stripe-account", "acct_0")).await, Resolution::NotFound);
+        assert_eq!(
+            resolve(
+                &resolver,
+                RequestInfo::new("x", "/").header("stripe-account", "acct_9")
+            )
+            .await,
+            found(2)
+        );
+        assert_eq!(
+            resolve(
+                &resolver,
+                RequestInfo::new("x", "/").header("stripe-account", "acct_0")
+            )
+            .await,
+            Resolution::NotFound
+        );
     }
 
     #[tokio::test]
     async fn chain_falls_back() {
-        let chain = Chain::new().then(HeaderResolver::new()).then(DomainResolver);
-        assert_eq!(resolve(&chain, RequestInfo::new("acme.test", "/")).await, found(1));
-        assert_eq!(resolve(&chain, RequestInfo::new("acme.test", "/").header("x-tenant-id", "2")).await, found(2));
-        assert_eq!(resolve(&chain, RequestInfo::new("nope.test", "/").header("x-tenant-id", "9")).await, Resolution::NotFound);
-        assert_eq!(resolve(&chain, RequestInfo::new("example.com", "/")).await, Resolution::Skip);
+        let chain = Chain::new()
+            .then(HeaderResolver::new())
+            .then(DomainResolver);
+        assert_eq!(
+            resolve(&chain, RequestInfo::new("acme.test", "/")).await,
+            found(1)
+        );
+        assert_eq!(
+            resolve(
+                &chain,
+                RequestInfo::new("acme.test", "/").header("x-tenant-id", "2")
+            )
+            .await,
+            found(2)
+        );
+        assert_eq!(
+            resolve(
+                &chain,
+                RequestInfo::new("nope.test", "/").header("x-tenant-id", "9")
+            )
+            .await,
+            Resolution::NotFound
+        );
+        assert_eq!(
+            resolve(&chain, RequestInfo::new("example.com", "/")).await,
+            Resolution::Skip
+        );
     }
 
     struct Counting(Arc<AtomicUsize>);
@@ -887,7 +1084,11 @@ mod tests {
         fn name(&self) -> &'static str {
             "counting"
         }
-        async fn resolve(&self, request: &dyn RequestView, source: &dyn TenantSource) -> Result<Resolution> {
+        async fn resolve(
+            &self,
+            request: &dyn RequestView,
+            source: &dyn TenantSource,
+        ) -> Result<Resolution> {
             self.0.fetch_add(1, Ordering::SeqCst);
             DomainResolver.resolve(request, source).await
         }
@@ -901,7 +1102,10 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let cached = Cached::new(Counting(calls.clone()), Duration::from_secs(60));
         for _ in 0..3 {
-            assert_eq!(resolve(&cached, RequestInfo::new("acme.test", "/")).await, found(1));
+            assert_eq!(
+                resolve(&cached, RequestInfo::new("acme.test", "/")).await,
+                found(1)
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         invalidate_tenant(&TenantId::Int(1));

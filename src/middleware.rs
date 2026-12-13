@@ -52,13 +52,20 @@ impl OnFail {
 
 /// The default `404 {"message": "Tenant not found."}`.
 pub fn not_found() -> Response {
-    Json(json!({ "message": "Tenant not found." })).into_response().with_status(404)
+    Json(json!({ "message": "Tenant not found." }))
+        .into_response()
+        .with_status(404)
 }
 
 /// The `503` of a tenant in maintenance.
 pub fn maintenance_response(maintenance: &Maintenance) -> Response {
-    let message = maintenance.message.clone().unwrap_or_else(|| "Service unavailable.".into());
-    let response = Json(json!({ "message": message })).into_response().with_status(503);
+    let message = maintenance
+        .message
+        .clone()
+        .unwrap_or_else(|| "Service unavailable.".into());
+    let response = Json(json!({ "message": message }))
+        .into_response()
+        .with_status(503);
     match maintenance.retry_after {
         Some(seconds) => response.with_header("retry-after", seconds.to_string()),
         None => response,
@@ -71,7 +78,11 @@ pub const BYPASS_HEADER: &str = "x-tenancy-bypass";
 pub const BYPASS_COOKIE: &str = "tenancy_bypass";
 
 fn bypasses(request: &Request, maintenance: &Maintenance) -> bool {
-    let Some(secret) = maintenance.secret.as_deref().filter(|secret| !secret.is_empty()) else {
+    let Some(secret) = maintenance
+        .secret
+        .as_deref()
+        .filter(|secret| !secret.is_empty())
+    else {
         return false;
     };
     let presented = request
@@ -184,7 +195,11 @@ impl InitializeTenancy {
 }
 
 impl Middleware for InitializeTenancy {
-    fn handle(&self, request: Request, next: Next) -> impl Future<Output = Result<Response>> + Send {
+    fn handle(
+        &self,
+        request: Request,
+        next: Next,
+    ) -> impl Future<Output = Result<Response>> + Send {
         let this = self.clone();
         async move { this.run(request, next).await }
     }
@@ -213,7 +228,11 @@ impl PreventAccessFromCentralDomains {
 }
 
 impl Middleware for PreventAccessFromCentralDomains {
-    fn handle(&self, request: Request, next: Next) -> impl Future<Output = Result<Response>> + Send {
+    fn handle(
+        &self,
+        request: Request,
+        next: Next,
+    ) -> impl Future<Output = Result<Response>> + Send {
         let on_fail = self.on_fail.clone();
         async move {
             let tenancy = Tenancy::current_instance().await?;
@@ -250,7 +269,11 @@ impl CentralOnly {
 }
 
 impl Middleware for CentralOnly {
-    fn handle(&self, request: Request, next: Next) -> impl Future<Output = Result<Response>> + Send {
+    fn handle(
+        &self,
+        request: Request,
+        next: Next,
+    ) -> impl Future<Output = Result<Response>> + Send {
         let on_fail = self.on_fail.clone();
         async move {
             let tenancy = Tenancy::current_instance().await?;
@@ -264,7 +287,10 @@ impl Middleware for CentralOnly {
 
 /// The default resolver: [`DomainResolver`] cached for the configured TTL.
 pub(crate) fn default_resolver(tenancy: &Tenancy) -> Arc<dyn Resolver> {
-    Arc::new(Cached::new(DomainResolver, tenancy.config().resolver_cache_ttl))
+    Arc::new(Cached::new(
+        DomainResolver,
+        tenancy.config().resolver_cache_ttl,
+    ))
 }
 
 #[cfg(test)]

@@ -50,7 +50,9 @@ pub fn target(tenancy: &Tenancy, tenant: &Tenant) -> Result<StorageTarget> {
     let fragment = tenant.id.as_identifier_fragment();
     let Some(template) = settings.s3_disk.as_deref() else {
         let base = laravel::config().app.base_path.clone();
-        return Ok(StorageTarget::LocalRoot(base.join(&settings.local_root).join(fragment)));
+        return Ok(StorageTarget::LocalRoot(
+            base.join(&settings.local_root).join(fragment),
+        ));
     };
     let s3 = s3_template(template)?;
     let own_bucket = tenant
@@ -71,8 +73,14 @@ pub fn target(tenancy: &Tenancy, tenant: &Tenant) -> Result<StorageTarget> {
 fn s3_template(name: &str) -> Result<String> {
     match laravel::config().section::<Filesystems>().disks.get(name) {
         Some(DiskConfig::S3(s3)) => Ok(s3.bucket.clone()),
-        Some(_) => Err(TenancyError::Config(format!("the tenant storage disk `{name}` isn't an S3 disk")).into()),
-        None => Err(TenancyError::Config(format!("the tenant storage disk `{name}` isn't defined")).into()),
+        Some(_) => Err(TenancyError::Config(format!(
+            "the tenant storage disk `{name}` isn't an S3 disk"
+        ))
+        .into()),
+        None => Err(TenancyError::Config(format!(
+            "the tenant storage disk `{name}` isn't defined"
+        ))
+        .into()),
     }
 }
 
@@ -86,13 +94,20 @@ pub fn build(tenancy: &Tenancy, target: &StorageTarget) -> Result<Disk> {
         StorageTarget::LocalRoot(root) => laravel::storage::build(LocalDisk::new(root.clone())),
         StorageTarget::SharedBucket { bucket, .. } | StorageTarget::OwnBucket(bucket) => {
             let template = tenancy.config().storage.s3_disk.clone().unwrap_or_default();
-            match laravel::config().section::<Filesystems>().disks.get(&template) {
+            match laravel::config()
+                .section::<Filesystems>()
+                .disks
+                .get(&template)
+            {
                 Some(DiskConfig::S3(s3)) => {
                     let mut s3 = s3.clone();
                     s3.bucket.clone_from(bucket);
                     laravel::storage::build(s3)
                 }
-                _ => Err(TenancyError::Config(format!("the tenant storage disk `{template}` isn't an S3 disk")).into()),
+                _ => Err(TenancyError::Config(format!(
+                    "the tenant storage disk `{template}` isn't an S3 disk"
+                ))
+                .into()),
             }
         }
     }
@@ -119,7 +134,11 @@ impl TenantDisk {
             StorageTarget::SharedBucket { prefix, .. } => prefix.clone(),
             StorageTarget::LocalRoot(_) | StorageTarget::OwnBucket(_) => String::new(),
         };
-        Ok(Self { disk, prefix, target })
+        Ok(Self {
+            disk,
+            prefix,
+            target,
+        })
     }
 
     /// Where the files live.
@@ -207,7 +226,11 @@ impl TenantDisk {
     /// Fails when a delete fails.
     pub async fn delete_everything(&self) -> Result<usize> {
         if let StorageTarget::LocalRoot(root) = &self.target {
-            let count = self.all_files("").await.map(|files| files.len()).unwrap_or(0);
+            let count = self
+                .all_files("")
+                .await
+                .map(|files| files.len())
+                .unwrap_or(0);
             if root.exists() {
                 std::fs::remove_dir_all(root).map_err(laravel::Error::from)?;
             }
@@ -273,7 +296,10 @@ mod tests {
 
     #[test]
     fn rejects_paths_that_leave_the_root() {
-        assert_eq!(join_prefix("tenants/1", "a/b.txt").unwrap(), "tenants/1/a/b.txt");
+        assert_eq!(
+            join_prefix("tenants/1", "a/b.txt").unwrap(),
+            "tenants/1/a/b.txt"
+        );
         assert_eq!(join_prefix("tenants/1", "/a").unwrap(), "tenants/1/a");
         assert_eq!(join_prefix("tenants/1", "").unwrap(), "tenants/1");
         assert_eq!(join_prefix("", "a").unwrap(), "a");

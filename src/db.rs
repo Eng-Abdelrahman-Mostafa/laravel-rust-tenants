@@ -13,7 +13,8 @@ use crate::sql::trusted;
 ///
 /// Fails when the connection isn't registered.
 pub fn connection() -> Result<Connection> {
-    match crate::context::frame().and_then(|frame| frame.scope.connection().map(ToOwned::to_owned)) {
+    match crate::context::frame().and_then(|frame| frame.scope.connection().map(ToOwned::to_owned))
+    {
         Some(name) => laravel::db::connection(&name),
         None => laravel::db::default_connection(),
     }

@@ -76,7 +76,9 @@ impl ProvisionStep for TenantRow {
         let store = tenancy.store();
         context.tenant = store.create(context.tenant.clone()).await?;
         for (host, kind, primary) in context.domains.clone() {
-            store.add_domain(&context.tenant.id, &host, kind, primary).await?;
+            store
+                .add_domain(&context.tenant.id, &host, kind, primary)
+                .await?;
         }
         Ok(())
     }
@@ -101,7 +103,12 @@ impl ProvisionStep for Database {
 
     async fn compensate(&self, tenancy: &Tenancy, context: &mut ProvisionContext) -> Result<()> {
         match context.created.take() {
-            Some(created) => tenancy.admin().drop_created(&context.tenant, &created).await,
+            Some(created) => {
+                tenancy
+                    .admin()
+                    .drop_created(&context.tenant, &created)
+                    .await
+            }
             None => Ok(()),
         }
     }
@@ -158,7 +165,9 @@ impl ProvisionStep for HookStep {
     async fn run(&self, tenancy: &Tenancy, context: &mut ProvisionContext) -> Result<()> {
         let tenant = Arc::new(context.tenant.clone());
         let run = Arc::clone(&self.run);
-        tenancy.run(Arc::clone(&tenant), async move { run(tenant).await }).await?
+        tenancy
+            .run(Arc::clone(&tenant), async move { run(tenant).await })
+            .await?
     }
 
     async fn compensate(&self, tenancy: &Tenancy, context: &mut ProvisionContext) -> Result<()> {
@@ -166,7 +175,9 @@ impl ProvisionStep for HookStep {
             return Ok(());
         };
         let tenant = Arc::new(context.tenant.clone());
-        tenancy.run(Arc::clone(&tenant), async move { compensate(tenant).await }).await?
+        tenancy
+            .run(Arc::clone(&tenant), async move { compensate(tenant).await })
+            .await?
     }
 }
 
@@ -179,7 +190,9 @@ pub struct Provisioner {
 
 impl std::fmt::Debug for Provisioner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.steps.iter().map(|step| step.name().to_owned())).finish()
+        f.debug_list()
+            .entries(self.steps.iter().map(|step| step.name().to_owned()))
+            .finish()
     }
 }
 
@@ -188,8 +201,12 @@ impl Provisioner {
     /// builder with [`TenancyBuilder::provision_hook`](crate::TenancyBuilder::provision_hook).
     #[must_use]
     pub fn new(tenancy: Tenancy) -> Self {
-        let mut steps: Vec<Arc<dyn ProvisionStep>> =
-            vec![Arc::new(TenantRow), Arc::new(Database), Arc::new(Migrate), Arc::new(Seed)];
+        let mut steps: Vec<Arc<dyn ProvisionStep>> = vec![
+            Arc::new(TenantRow),
+            Arc::new(Database),
+            Arc::new(Migrate),
+            Arc::new(Seed),
+        ];
         for (name, hook) in &tenancy.schema().hooks {
             steps.push(Arc::new(HookStep {
                 name: name.clone(),
@@ -209,7 +226,11 @@ impl Provisioner {
 
     /// Append a hook that runs inside the new tenant's scope.
     #[must_use]
-    pub fn hook(mut self, name: &str, run: impl Fn(Arc<Tenant>) -> BoxFuture<()> + Send + Sync + 'static) -> Self {
+    pub fn hook(
+        mut self,
+        name: &str,
+        run: impl Fn(Arc<Tenant>) -> BoxFuture<()> + Send + Sync + 'static,
+    ) -> Self {
         self.steps.push(Arc::new(HookStep {
             name: name.to_owned(),
             run: Arc::new(run),
@@ -237,7 +258,10 @@ impl Provisioner {
     /// The step names, in order.
     #[must_use]
     pub fn step_names(&self) -> Vec<String> {
-        self.steps.iter().map(|step| step.name().to_owned()).collect()
+        self.steps
+            .iter()
+            .map(|step| step.name().to_owned())
+            .collect()
     }
 
     /// Provision `tenant` with no domains.
@@ -254,7 +278,11 @@ impl Provisioner {
     /// # Errors
     ///
     /// Returns [`TenancyError::ProvisioningFailed`] after compensating the completed steps.
-    pub async fn provision_with_domains(&self, tenant: Tenant, domains: Vec<(String, DomainKind, bool)>) -> Result<Tenant> {
+    pub async fn provision_with_domains(
+        &self,
+        tenant: Tenant,
+        domains: Vec<(String, DomainKind, bool)>,
+    ) -> Result<Tenant> {
         let mut context = ProvisionContext {
             tenant,
             domains,
@@ -268,7 +296,9 @@ impl Provisioner {
                 for done in self.steps[..index].iter().rev() {
                     match done.compensate(&self.tenancy, &mut context).await {
                         Ok(()) => report.compensated.push(done.name().to_owned()),
-                        Err(compensation) => report.failed.push((done.name().to_owned(), compensation.to_string())),
+                        Err(compensation) => report
+                            .failed
+                            .push((done.name().to_owned(), compensation.to_string())),
                     }
                 }
                 events::notify(events::TenantProvisioningFailed {
@@ -327,7 +357,8 @@ impl ProvisionTenant {
     /// Attach a domain.
     #[must_use]
     pub fn domain(mut self, host: &str, kind: DomainKind, primary: bool) -> Self {
-        self.domains.push((host.to_owned(), kind.as_str().to_owned(), primary));
+        self.domains
+            .push((host.to_owned(), kind.as_str().to_owned(), primary));
         self
     }
 }

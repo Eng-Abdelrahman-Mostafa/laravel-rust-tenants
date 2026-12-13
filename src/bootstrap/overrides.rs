@@ -30,7 +30,9 @@ impl Overrides {
     /// An override by key (`mail.from`, `timezone`, ...).
     #[must_use]
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
-        self.values.get(key).and_then(|value| serde_json::from_value(value.clone()).ok())
+        self.values
+            .get(key)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
     }
 
     /// Every override.
@@ -52,7 +54,10 @@ pub struct ConfigOverrides {
 impl std::fmt::Debug for ConfigOverrides {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfigOverrides")
-            .field("mapped", &self.mapped.iter().map(|(key, _)| key).collect::<Vec<_>>())
+            .field(
+                "mapped",
+                &self.mapped.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -68,8 +73,10 @@ impl ConfigOverrides {
     #[must_use]
     pub fn map_data(mut self, key: impl Into<String>, data_key: impl Into<String>) -> Self {
         let data_key = data_key.into();
-        self.mapped
-            .push((key.into(), Arc::new(move |tenant: &Tenant| tenant.data.get(&data_key).cloned())));
+        self.mapped.push((
+            key.into(),
+            Arc::new(move |tenant: &Tenant| tenant.data.get(&data_key).cloned()),
+        ));
         self
     }
 
@@ -77,14 +84,20 @@ impl ConfigOverrides {
     #[must_use]
     pub fn map_column(mut self, key: impl Into<String>, column: impl Into<String>) -> Self {
         let column = column.into();
-        self.mapped
-            .push((key.into(), Arc::new(move |tenant: &Tenant| tenant.columns.get(&column).cloned())));
+        self.mapped.push((
+            key.into(),
+            Arc::new(move |tenant: &Tenant| tenant.columns.get(&column).cloned()),
+        ));
         self
     }
 
     /// Map override `key` with a function of the tenant.
     #[must_use]
-    pub fn map(mut self, key: impl Into<String>, map: impl Fn(&Tenant) -> Option<Value> + Send + Sync + 'static) -> Self {
+    pub fn map(
+        mut self,
+        key: impl Into<String>,
+        map: impl Fn(&Tenant) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
         self.mapped.push((key.into(), Arc::new(map)));
         self
     }
@@ -131,12 +144,25 @@ mod tests {
 
     #[test]
     fn resolves_data_mapped_and_builtin_keys() {
-        let mut tenant = Tenant::new(1).with("timezone", "Africa/Cairo").with("mail_from", "acme@example.com");
+        let mut tenant = Tenant::new(1)
+            .with("timezone", "Africa/Cairo")
+            .with("mail_from", "acme@example.com");
         tenant.set(keys::OVERRIDES, json!({ "sms.sender": "ACME" }));
-        let overrides = ConfigOverrides::new().map_data("mail.from", "mail_from").resolve(&tenant);
-        assert_eq!(overrides.get::<String>("timezone").as_deref(), Some("Africa/Cairo"));
-        assert_eq!(overrides.get::<String>("mail.from").as_deref(), Some("acme@example.com"));
-        assert_eq!(overrides.get::<String>("sms.sender").as_deref(), Some("ACME"));
+        let overrides = ConfigOverrides::new()
+            .map_data("mail.from", "mail_from")
+            .resolve(&tenant);
+        assert_eq!(
+            overrides.get::<String>("timezone").as_deref(),
+            Some("Africa/Cairo")
+        );
+        assert_eq!(
+            overrides.get::<String>("mail.from").as_deref(),
+            Some("acme@example.com")
+        );
+        assert_eq!(
+            overrides.get::<String>("sms.sender").as_deref(),
+            Some("ACME")
+        );
         assert_eq!(overrides.get::<String>("locale"), None);
     }
 }

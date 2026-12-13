@@ -17,7 +17,9 @@ async fn note_bodies() -> Vec<String> {
         .select()
         .await
         .unwrap();
-    rows.iter().map(|row| row.try_get::<String>("body").unwrap()).collect()
+    rows.iter()
+        .map(|row| row.try_get::<String>("body").unwrap())
+        .collect()
 }
 
 async fn add_note(body: &str) {
@@ -42,7 +44,10 @@ async fn database_per_tenant_isolates_and_restores() {
         let acme = provisioner
             .provision_with_domains(
                 Tenant::new(0).with_type("school").with("plan", "pro"),
-                vec![("acme.test".into(), DomainKind::Frontend, true), ("api.acme.test".into(), DomainKind::Backend, false)],
+                vec![
+                    ("acme.test".into(), DomainKind::Frontend, true),
+                    ("api.acme.test".into(), DomainKind::Backend, false),
+                ],
             )
             .await
             .unwrap();
@@ -50,8 +55,14 @@ async fn database_per_tenant_isolates_and_restores() {
         assert_ne!(acme.id, globex.id);
         assert!(matches!(acme.id, TenantId::Int(id) if id > 0));
 
-        tenancy.run(acme.clone(), add_note("acme note")).await.unwrap();
-        tenancy.run(globex.clone(), add_note("globex note")).await.unwrap();
+        tenancy
+            .run(acme.clone(), add_note("acme note"))
+            .await
+            .unwrap();
+        tenancy
+            .run(globex.clone(), add_note("globex note"))
+            .await
+            .unwrap();
 
         // Each tenant sees only its own rows, including when scopes nest.
         let nested = tenancy
@@ -73,7 +84,14 @@ async fn database_per_tenant_isolates_and_restores() {
 
         // Central context has no `notes` table at all.
         let central_has_notes = tenancy
-            .central(async { laravel::db::manager().default_connection().unwrap().schema().has_table("notes").await })
+            .central(async {
+                laravel::db::manager()
+                    .default_connection()
+                    .unwrap()
+                    .schema()
+                    .has_table("notes")
+                    .await
+            })
             .await
             .unwrap();
         assert!(!central_has_notes);
@@ -85,7 +103,16 @@ async fn database_per_tenant_isolates_and_restores() {
         let domains = tenancy.store().domains(&acme.id).await.unwrap();
         assert_eq!(domains.len(), 2);
         assert!(domains[0].is_primary);
-        assert_eq!(tenancy.store().find_by_domain("API.ACME.TEST").await.unwrap().unwrap().id, acme.id);
+        assert_eq!(
+            tenancy
+                .store()
+                .find_by_domain("API.ACME.TEST")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            acme.id
+        );
 
         // Atomic data patches keep other keys and remove nulls.
         let mut patch = serde_json::Map::new();
@@ -97,7 +124,14 @@ async fn database_per_tenant_isolates_and_restores() {
         assert!(!patched.data.contains_key("plan"));
 
         // Migrating again is a no-op.
-        assert!(tenancy.migrate(acme.clone()).await.unwrap().migrations.is_empty());
+        assert!(
+            tenancy
+                .migrate(acme.clone())
+                .await
+                .unwrap()
+                .migrations
+                .is_empty()
+        );
 
         // Leases end with their scope.
         assert_eq!(tenancy.registry().leases("tenancy_db_1"), 0);
@@ -113,16 +147,28 @@ async fn failed_provisioning_compensates() {
     let app = common::configure("comp", common::default_tenancy).create();
     common::with_central(&app, "comp", async |tenancy: Tenancy| {
         let result = Provisioner::new(tenancy.clone())
-            .hook("explode", |_tenant| Box::pin(async { Err(laravel::Error::msg("hook failed")) }))
+            .hook("explode", |_tenant| {
+                Box::pin(async { Err(laravel::Error::msg("hook failed")) })
+            })
             .provision(Tenant::new(0))
             .await;
         let message = result.unwrap_err().to_string();
         assert!(message.contains("`explode`"), "{message}");
-        assert!(message.contains("compensated: [seed, migrate, database, tenant_row]"), "{message}");
+        assert!(
+            message.contains("compensated: [seed, migrate, database, tenant_row]"),
+            "{message}"
+        );
         assert!(tenancy.store().all(None).await.unwrap().is_empty());
-        let leftovers = tenancy.admin().databases_with_prefix("lrt_t").await.unwrap();
+        let leftovers = tenancy
+            .admin()
+            .databases_with_prefix("lrt_t")
+            .await
+            .unwrap();
         let suffix = format!("_comp{}", tenancy::testing::database_suffix());
-        assert!(leftovers.iter().all(|name| !name.ends_with(&suffix)), "{leftovers:?}");
+        assert!(
+            leftovers.iter().all(|name| !name.ends_with(&suffix)),
+            "{leftovers:?}"
+        );
     })
     .await;
 }
@@ -135,15 +181,15 @@ async fn middleware_identifies_tenants_and_fails_closed() {
     let app = common::configure("http", common::default_tenancy)
         .with_routing(|routing, _| {
             routing.web(|route| {
-                route
-                    .middleware(InitializeTenancy::new())
-                    .group(|route| {
-                        route.get("/whoami", async || {
-                            let id = tenancy::current_id().map(|id| id.to_string()).unwrap_or_default();
-                            let notes = note_bodies().await;
-                            Json(json!({ "tenant": id, "notes": notes }))
-                        });
+                route.middleware(InitializeTenancy::new()).group(|route| {
+                    route.get("/whoami", async || {
+                        let id = tenancy::current_id()
+                            .map(|id| id.to_string())
+                            .unwrap_or_default();
+                        let notes = note_bodies().await;
+                        Json(json!({ "tenant": id, "notes": notes }))
                     });
+                });
                 route.middleware(CentralOnly::new()).group(|route| {
                     route.get("/signup", async || {
                         Json(json!({ "tenant": tenancy::current_id().map(|id| id.to_string()) }))
@@ -156,25 +202,37 @@ async fn middleware_identifies_tenants_and_fails_closed() {
     let client = Arc::clone(&app);
     common::with_central(&app, "http", async move |tenancy: Tenancy| {
         let acme = Provisioner::new(tenancy.clone())
-            .provision_with_domains(Tenant::new(0), vec![("acme.test".into(), DomainKind::Frontend, true)])
+            .provision_with_domains(
+                Tenant::new(0),
+                vec![("acme.test".into(), DomainKind::Frontend, true)],
+            )
             .await
             .unwrap();
         tenancy.run(acme.clone(), add_note("hello")).await.unwrap();
 
         let response = client.get("http://acme.test/whoami").await;
         response.assert_status(200);
-        assert_eq!(response.json(), json!({ "tenant": acme.id.to_string(), "notes": ["hello"] }));
+        assert_eq!(
+            response.json(),
+            json!({ "tenant": acme.id.to_string(), "notes": ["hello"] })
+        );
 
         let missing = client.get("http://nobody.test/whoami").await;
         missing.assert_status(404);
         assert_eq!(missing.json(), json!({ "message": "Tenant not found." }));
 
         // Central routes refuse tenant hosts, and tenant routes refuse central hosts.
-        client.get("http://acme.test/signup").await.assert_status(404);
+        client
+            .get("http://acme.test/signup")
+            .await
+            .assert_status(404);
         let central = client.get("http://central.test/signup").await;
         central.assert_status(200);
         assert_eq!(central.json(), json!({ "tenant": null }));
-        client.get("http://central.test/whoami").await.assert_status(404);
+        client
+            .get("http://central.test/whoami")
+            .await
+            .assert_status(404);
 
         // Maintenance applies to every tenant route, with a bypass secret.
         let mut down = acme.clone();
@@ -209,7 +267,11 @@ impl WriteNote {
     }
 
     async fn handle(self) -> laravel::Result<()> {
-        assert_eq!(tenancy::current_id(), self.tenant.0, "the job runs in its tenant");
+        assert_eq!(
+            tenancy::current_id(),
+            self.tenant.0,
+            "the job runs in its tenant"
+        );
         add_note(&self.body).await;
         Ok(())
     }
@@ -230,8 +292,16 @@ async fn jobs_restore_their_tenant_and_provisioning_can_be_queued() {
             .dispatch()
             .await
             .unwrap();
-        let acme = tenancy.store().find_by_domain("acme.test").await.unwrap().expect("provisioned by the job");
-        let globex = Provisioner::new(tenancy.clone()).provision(Tenant::new(0)).await.unwrap();
+        let acme = tenancy
+            .store()
+            .find_by_domain("acme.test")
+            .await
+            .unwrap()
+            .expect("provisioned by the job");
+        let globex = Provisioner::new(tenancy.clone())
+            .provision(Tenant::new(0))
+            .await
+            .unwrap();
 
         // Dispatched inside a tenant: the key defaults to the current tenant.
         tenancy
@@ -255,8 +325,14 @@ async fn jobs_restore_their_tenant_and_provisioning_can_be_queued() {
         .await
         .unwrap();
 
-        assert_eq!(tenancy.run(acme.clone(), note_bodies()).await.unwrap(), ["from acme"]);
-        assert_eq!(tenancy.run(globex.clone(), note_bodies()).await.unwrap(), ["for globex"]);
+        assert_eq!(
+            tenancy.run(acme.clone(), note_bodies()).await.unwrap(),
+            ["from acme"]
+        );
+        assert_eq!(
+            tenancy.run(globex.clone(), note_bodies()).await.unwrap(),
+            ["for globex"]
+        );
         assert_eq!(TenantKey::tenant(7).scoped("post:1"), "tenant:7:post:1");
     })
     .await;
@@ -277,19 +353,32 @@ async fn purge_previews_confirms_and_tears_down() {
 
         let provisioner = Provisioner::new(tenancy.clone());
         let acme = provisioner
-            .provision_with_domains(Tenant::new(0), vec![("doomed.test".into(), DomainKind::Frontend, true)])
+            .provision_with_domains(
+                Tenant::new(0),
+                vec![("doomed.test".into(), DomainKind::Frontend, true)],
+            )
             .await
             .unwrap();
         let survivor = provisioner.provision(Tenant::new(0)).await.unwrap();
         tenancy
             .run(acme.clone(), async {
-                tenancy::storage::disk().unwrap().put("a/b.txt", "x").await.unwrap();
+                tenancy::storage::disk()
+                    .unwrap()
+                    .put("a/b.txt", "x")
+                    .await
+                    .unwrap();
                 add_note("doomed").await;
             })
             .await
             .unwrap();
         tenancy
-            .run(survivor.clone(), async { tenancy::storage::disk().unwrap().put("keep.txt", "y").await.unwrap() })
+            .run(survivor.clone(), async {
+                tenancy::storage::disk()
+                    .unwrap()
+                    .put("keep.txt", "y")
+                    .await
+                    .unwrap()
+            })
             .await
             .unwrap();
 
@@ -304,25 +393,48 @@ async fn purge_previews_confirms_and_tears_down() {
         assert!(purge::purge(&tenancy, &plan, "yes").await.is_err());
         assert!(tenancy.store().find(&acme.id).await.unwrap().is_some());
 
-        let report = purge::purge(&tenancy, &plan, &acme.id.to_string()).await.unwrap();
+        let report = purge::purge(&tenancy, &plan, &acme.id.to_string())
+            .await
+            .unwrap();
         assert!(report.steps.last().unwrap().contains("row"));
         assert!(tenancy.store().find(&acme.id).await.unwrap().is_none());
-        assert!(tenancy.store().find_by_domain("doomed.test").await.unwrap().is_none());
+        assert!(
+            tenancy
+                .store()
+                .find_by_domain("doomed.test")
+                .await
+                .unwrap()
+                .is_none()
+        );
         let name = tenancy::bootstrap::database::database_name(&tenancy, &acme).unwrap();
         assert!(!tenancy.admin().database_exists(&name).await.unwrap());
 
         // The other tenant is untouched.
         let kept = tenancy
-            .run(survivor.clone(), async { tenancy::storage::disk().unwrap().exists("keep.txt").await.unwrap() })
+            .run(survivor.clone(), async {
+                tenancy::storage::disk()
+                    .unwrap()
+                    .exists("keep.txt")
+                    .await
+                    .unwrap()
+            })
             .await
             .unwrap();
         assert!(kept);
-        tenancy::storage::TenantDisk::for_tenant(&tenancy, &survivor).unwrap().delete_everything().await.unwrap();
+        tenancy::storage::TenantDisk::for_tenant(&tenancy, &survivor)
+            .unwrap()
+            .delete_everything()
+            .await
+            .unwrap();
 
         // A plan with refusals is never executed, whatever the confirmation.
         let mut refused = purge::preview(&tenancy, &survivor).await.unwrap();
         refused.refusals.push("forced".into());
-        assert!(purge::purge(&tenancy, &refused, &survivor.id.to_string()).await.is_err());
+        assert!(
+            purge::purge(&tenancy, &refused, &survivor.id.to_string())
+                .await
+                .is_err()
+        );
     })
     .await;
 }
@@ -335,9 +447,18 @@ async fn commands_select_isolate_failures_and_summarize() {
     let app = common::configure("cli", common::default_tenancy).create();
     common::with_central(&app, "cli", async |tenancy: Tenancy| {
         let provisioner = Provisioner::new(tenancy.clone());
-        let acme = provisioner.provision(Tenant::new(0).with_type("school")).await.unwrap();
-        let globex = provisioner.provision(Tenant::new(0).with_type("company")).await.unwrap();
-        let initech = provisioner.provision(Tenant::new(0).with_type("school")).await.unwrap();
+        let acme = provisioner
+            .provision(Tenant::new(0).with_type("school"))
+            .await
+            .unwrap();
+        let globex = provisioner
+            .provision(Tenant::new(0).with_type("company"))
+            .await
+            .unwrap();
+        let initech = provisioner
+            .provision(Tenant::new(0).with_type("school"))
+            .await
+            .unwrap();
 
         app.command("tenants:list")
             .await
@@ -348,7 +469,9 @@ async fn commands_select_isolate_failures_and_summarize() {
         // A selection is required.
         app.command("tenants:migrate").await.assert_failed();
         // Unknown tenants are an error, not a silent no-op.
-        app.command("tenants:migrate --tenant 999").await.assert_failed();
+        app.command("tenants:migrate --tenant 999")
+            .await
+            .assert_failed();
 
         app.command("tenants:migrate --all")
             .await
@@ -363,10 +486,13 @@ async fn commands_select_isolate_failures_and_summarize() {
         tenancy.admin().close_pools(&globex);
         let globex_db = tenancy::bootstrap::database::database_name(&tenancy, &globex).unwrap();
         tenancy.admin().drop_database(&globex_db).await.unwrap();
-        app.command(&format!("tenants:migrate --tenants {},{},{}", acme.id, globex.id, initech.id))
-            .await
-            .assert_exit_code(1)
-            .assert_error_output_contains("2 succeeded, 1 failed, 0 skipped");
+        app.command(&format!(
+            "tenants:migrate --tenants {},{},{}",
+            acme.id, globex.id, initech.id
+        ))
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("2 succeeded, 1 failed, 0 skipped");
         app.command(&format!(
             "tenants:migrate --tenants {},{} --concurrency 1 --stop-on-failure",
             globex.id, initech.id
@@ -376,28 +502,53 @@ async fn commands_select_isolate_failures_and_summarize() {
         .assert_error_output_contains("1 failed, 1 skipped");
         tenancy.admin().create_database(&globex_db).await.unwrap();
 
-        app.command(&format!("tenants:maintenance on --tenant {} --message Upgrading --retry-after 60", acme.id))
+        app.command(&format!(
+            "tenants:maintenance on --tenant {} --message Upgrading --retry-after 60",
+            acme.id
+        ))
+        .await
+        .assert_successful();
+        let maintenance = tenancy
+            .store()
+            .find(&acme.id)
             .await
-            .assert_successful();
-        let maintenance = tenancy.store().find(&acme.id).await.unwrap().unwrap().maintenance().unwrap();
+            .unwrap()
+            .unwrap()
+            .maintenance()
+            .unwrap();
         assert_eq!(maintenance.message.as_deref(), Some("Upgrading"));
         assert_eq!(maintenance.retry_after, Some(60));
         app.command(&format!("tenants:maintenance off --tenant {}", acme.id))
             .await
             .assert_successful();
-        assert!(tenancy.store().find(&acme.id).await.unwrap().unwrap().maintenance().is_none());
+        assert!(
+            tenancy
+                .store()
+                .find(&acme.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .maintenance()
+                .is_none()
+        );
 
         app.command(&format!("tenants:purge --tenant {} --dry-run", initech.id))
             .await
             .assert_successful()
             .assert_output_contains("Database:");
         assert!(tenancy.store().find(&initech.id).await.unwrap().is_some());
-        app.command(&format!("tenants:purge --tenant {} --confirm wrong", initech.id))
-            .await
-            .assert_failed();
-        app.command(&format!("tenants:purge --tenant {} --confirm {}", initech.id, initech.id))
-            .await
-            .assert_successful();
+        app.command(&format!(
+            "tenants:purge --tenant {} --confirm wrong",
+            initech.id
+        ))
+        .await
+        .assert_failed();
+        app.command(&format!(
+            "tenants:purge --tenant {} --confirm {}",
+            initech.id, initech.id
+        ))
+        .await
+        .assert_successful();
         assert!(tenancy.store().find(&initech.id).await.unwrap().is_none());
     })
     .await;

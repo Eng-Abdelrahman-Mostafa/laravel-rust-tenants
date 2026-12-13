@@ -14,11 +14,12 @@
 
 pub mod admin;
 pub mod bootstrap;
+pub mod broadcast;
 pub mod cache;
 pub mod commands;
 pub mod config;
-pub mod db;
 mod context;
+pub mod db;
 pub mod error;
 pub mod events;
 pub mod id;
@@ -30,16 +31,18 @@ pub mod provider;
 pub mod provision;
 pub mod purge;
 pub mod queue;
+pub mod rate_limit;
 pub mod registry;
 pub mod resolver;
 pub mod rls;
+pub mod runner;
+pub mod schedule;
 pub mod signing;
 pub mod sql;
-pub mod runner;
 pub mod storage;
 pub mod store;
-pub mod testing;
 mod tenancy;
+pub mod testing;
 
 pub use bootstrap::{Bootstrapper, Scope};
 pub use config::TenancyConfig;

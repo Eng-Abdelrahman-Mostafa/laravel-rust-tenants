@@ -81,7 +81,11 @@ impl fmt::Display for CompensationReport {
         }
         write!(f, " (compensated: [{}]", self.compensated.join(", "))?;
         if !self.failed.is_empty() {
-            let failed: Vec<String> = self.failed.iter().map(|(step, error)| format!("{step}: {error}")).collect();
+            let failed: Vec<String> = self
+                .failed
+                .iter()
+                .map(|(step, error)| format!("{step}: {error}"))
+                .collect();
             write!(f, "; compensation failed: [{}]", failed.join(", "))?;
         }
         f.write_str(")")

@@ -35,7 +35,8 @@ pub struct TenancyServiceProvider {
 
 impl std::fmt::Debug for TenancyServiceProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TenancyServiceProvider").finish_non_exhaustive()
+        f.debug_struct("TenancyServiceProvider")
+            .finish_non_exhaustive()
     }
 }
 
@@ -59,7 +60,10 @@ impl TenancyServiceProvider {
     /// Configure the service: bootstrappers, tenant migrations, seeders. Replaces the defaults;
     /// start with `.default_bootstrappers()` to keep them.
     #[must_use]
-    pub fn bootstrappers(mut self, configure: impl Fn(TenancyBuilder) -> TenancyBuilder + Send + Sync + 'static) -> Self {
+    pub fn bootstrappers(
+        mut self,
+        configure: impl Fn(TenancyBuilder) -> TenancyBuilder + Send + Sync + 'static,
+    ) -> Self {
         self.configure = Arc::new(configure);
         self
     }

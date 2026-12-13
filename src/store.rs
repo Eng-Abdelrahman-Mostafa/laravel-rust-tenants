@@ -87,7 +87,10 @@ fn decode_any(row: &Row, column: &str) -> Json {
     if let Ok(value) = row.try_get::<Option<bool>>(column) {
         return value.map_or(Json::Null, Json::Bool);
     }
-    row.try_get::<Option<Json>>(column).ok().flatten().unwrap_or(Json::Null)
+    row.try_get::<Option<Json>>(column)
+        .ok()
+        .flatten()
+        .unwrap_or(Json::Null)
 }
 
 fn decode_json_object(row: &Row, column: &str) -> Map<String, Json> {
@@ -216,7 +219,9 @@ impl TenantStore {
             self.table(driver, &self.tenancy.config().tenants_table)?
         ));
         if let Some(tenant_type) = tenant_type {
-            statement.push(" WHERE tenant_type = ").bind(val(tenant_type.to_owned()));
+            statement
+                .push(" WHERE tenant_type = ")
+                .bind(val(tenant_type.to_owned()));
         }
         statement.push(" ORDER BY id");
         let rows = statement.query(&connection).select().await?;
@@ -245,10 +250,16 @@ impl TenantStore {
         }
         for column in tenant.columns.keys() {
             if !config.custom_columns.contains(column) {
-                return Err(TenancyError::Config(format!("`{column}` is not a declared tenant column")).into());
+                return Err(TenancyError::Config(format!(
+                    "`{column}` is not a declared tenant column"
+                ))
+                .into());
             }
         }
-        events::dispatch(events::TenantCreating { tenant: tenant.clone() }).await?;
+        events::dispatch(events::TenantCreating {
+            tenant: tenant.clone(),
+        })
+        .await?;
 
         let connection = self.connection()?;
         let driver = connection.driver();
@@ -293,7 +304,10 @@ impl TenantStore {
         } else {
             statement.query(&connection).insert().await?;
         }
-        events::notify(events::TenantCreated { tenant: tenant.clone() }).await;
+        events::notify(events::TenantCreated {
+            tenant: tenant.clone(),
+        })
+        .await;
         Ok(tenant)
     }
 
@@ -308,24 +322,35 @@ impl TenantStore {
         let driver = connection.driver();
         let mut statement = Statement::new(driver);
         statement
-            .push(&format!("UPDATE {} SET tenant_type = ", self.table(driver, &config.tenants_table)?))
+            .push(&format!(
+                "UPDATE {} SET tenant_type = ",
+                self.table(driver, &config.tenants_table)?
+            ))
             .bind(val(tenant.tenant_type.clone()))
             .push(", data = ")
             .bind(json_value(driver, &Json::Object(tenant.data.clone())));
         for (column, value) in &tenant.columns {
             if !config.custom_columns.contains(column) {
-                return Err(TenancyError::Config(format!("`{column}` is not a declared tenant column")).into());
+                return Err(TenancyError::Config(format!(
+                    "`{column}` is not a declared tenant column"
+                ))
+                .into());
             }
             statement
                 .push(&format!(", {} = ", quote_identifier(driver, column)?))
                 .bind(column_value(driver, value));
         }
-        statement.push(", updated_at = CURRENT_TIMESTAMP WHERE id = ").bind(id_value(&tenant.id));
+        statement
+            .push(", updated_at = CURRENT_TIMESTAMP WHERE id = ")
+            .bind(id_value(&tenant.id));
         if statement.query(&connection).update().await? == 0 {
             return Err(TenancyError::TenantNotFound(tenant.id.to_string()).into());
         }
         crate::resolver::invalidate_tenant(&tenant.id);
-        events::notify(events::TenantUpdated { tenant: tenant.clone() }).await;
+        events::notify(events::TenantUpdated {
+            tenant: tenant.clone(),
+        })
+        .await;
         Ok(())
     }
 
@@ -344,10 +369,13 @@ impl TenantStore {
         let mut statement = Statement::new(driver);
         match driver {
             Driver::Postgres => {
-                let (removed, set): (Vec<_>, Vec<_>) = patch.into_iter().partition(|(_, value)| value.is_null());
+                let (removed, set): (Vec<_>, Vec<_>) =
+                    patch.into_iter().partition(|(_, value)| value.is_null());
                 let set: Map<String, Json> = set.into_iter().collect();
                 statement
-                    .push(&format!("UPDATE {table} SET data = (COALESCE(data, '{{}}'::jsonb) || "))
+                    .push(&format!(
+                        "UPDATE {table} SET data = (COALESCE(data, '{{}}'::jsonb) || "
+                    ))
                     .bind(Value::json(Json::Object(set)))
                     .push("::jsonb)");
                 for (key, _) in removed {
@@ -356,18 +384,24 @@ impl TenantStore {
             }
             Driver::MySql | Driver::MariaDb => {
                 statement
-                    .push(&format!("UPDATE {table} SET data = JSON_MERGE_PATCH(COALESCE(data, JSON_OBJECT()), "))
+                    .push(&format!(
+                        "UPDATE {table} SET data = JSON_MERGE_PATCH(COALESCE(data, JSON_OBJECT()), "
+                    ))
                     .bind(val(Json::Object(patch).to_string()))
                     .push(")");
             }
             Driver::Sqlite => {
                 statement
-                    .push(&format!("UPDATE {table} SET data = json_patch(COALESCE(data, '{{}}'), "))
+                    .push(&format!(
+                        "UPDATE {table} SET data = json_patch(COALESCE(data, '{{}}'), "
+                    ))
                     .bind(val(Json::Object(patch).to_string()))
                     .push(")");
             }
         }
-        statement.push(", updated_at = CURRENT_TIMESTAMP WHERE id = ").bind(id_value(id));
+        statement
+            .push(", updated_at = CURRENT_TIMESTAMP WHERE id = ")
+            .bind(id_value(id));
         if statement.query(&connection).update().await? == 0 {
             return Err(TenancyError::TenantNotFound(id.to_string()).into());
         }
@@ -382,7 +416,10 @@ impl TenantStore {
     ///
     /// Fails when a `TenantDeleting` listener fails or the delete fails.
     pub async fn delete(&self, tenant: &Tenant) -> Result<()> {
-        events::dispatch(events::TenantDeleting { tenant: tenant.clone() }).await?;
+        events::dispatch(events::TenantDeleting {
+            tenant: tenant.clone(),
+        })
+        .await?;
         self.delete_row(tenant).await
     }
 
@@ -395,13 +432,19 @@ impl TenantStore {
         for table in [&config.domains_table, &config.lookups_table] {
             let mut statement = Statement::new(driver);
             statement
-                .push(&format!("DELETE FROM {} WHERE tenant_id = ", self.table(driver, table)?))
+                .push(&format!(
+                    "DELETE FROM {} WHERE tenant_id = ",
+                    self.table(driver, table)?
+                ))
                 .bind(id_value(&tenant.id));
             statement.query(&connection).delete().await?;
         }
         let mut statement = Statement::new(driver);
         statement
-            .push(&format!("DELETE FROM {} WHERE id = ", self.table(driver, &config.tenants_table)?))
+            .push(&format!(
+                "DELETE FROM {} WHERE id = ",
+                self.table(driver, &config.tenants_table)?
+            ))
             .bind(id_value(&tenant.id));
         statement.query(&connection).delete().await?;
         crate::resolver::invalidate_tenant(&tenant.id);
@@ -420,7 +463,8 @@ impl TenantStore {
             kind: DomainKind::parse(&row.try_get::<String>("kind")?),
             is_primary: row.try_get::<bool>("is_primary").unwrap_or_else(|_| {
                 // MySQL and SQLite booleans are integers.
-                row.try_get::<i64>("is_primary").is_ok_and(|value| value != 0)
+                row.try_get::<i64>("is_primary")
+                    .is_ok_and(|value| value != 0)
             }),
         })
     }
@@ -451,7 +495,13 @@ impl TenantStore {
     ///
     /// Fails with [`TenancyError::DomainTaken`] when another tenant (or this one) already has it,
     /// or when the host is a central domain.
-    pub async fn add_domain(&self, id: &TenantId, host: &str, kind: DomainKind, is_primary: bool) -> Result<Domain> {
+    pub async fn add_domain(
+        &self,
+        id: &TenantId,
+        host: &str,
+        kind: DomainKind,
+        is_primary: bool,
+    ) -> Result<Domain> {
         let host = normalize_host(host);
         if host.is_empty() || self.tenancy.config().is_central_host(&host) {
             return Err(TenancyError::Refused(format!("`{host}` can't be a tenant domain")).into());
@@ -478,7 +528,11 @@ impl TenantStore {
         if !matches!(driver, Driver::MySql | Driver::MariaDb) {
             statement.push(" RETURNING id");
         }
-        let domain_id = statement.query(&connection).insert_returning_id().await?.unwrap_or_default();
+        let domain_id = statement
+            .query(&connection)
+            .insert_returning_id()
+            .await?
+            .unwrap_or_default();
         let domain = Domain {
             id: domain_id,
             domain: host.clone(),
@@ -487,7 +541,10 @@ impl TenantStore {
             is_primary,
         };
         crate::resolver::invalidate_host(&host);
-        events::notify(events::DomainCreated { domain: domain.clone() }).await;
+        events::notify(events::DomainCreated {
+            domain: domain.clone(),
+        })
+        .await;
         Ok(domain)
     }
 
@@ -496,15 +553,27 @@ impl TenantStore {
     /// # Errors
     ///
     /// Fails when the domain doesn't exist or the new host is taken.
-    pub async fn update_domain(&self, host: &str, new_host: Option<&str>, kind: Option<DomainKind>, is_primary: Option<bool>) -> Result<Domain> {
+    pub async fn update_domain(
+        &self,
+        host: &str,
+        new_host: Option<&str>,
+        kind: Option<DomainKind>,
+        is_primary: Option<bool>,
+    ) -> Result<Domain> {
         let host = normalize_host(host);
         let mut domain = self
             .find_domain(&host)
             .await?
             .ok_or_else(|| TenancyError::Refused(format!("`{host}` is not a tenant domain")))?;
-        if let Some(new_host) = new_host.map(normalize_host).filter(|new_host| *new_host != host) {
+        if let Some(new_host) = new_host
+            .map(normalize_host)
+            .filter(|new_host| *new_host != host)
+        {
             if self.tenancy.config().is_central_host(&new_host) {
-                return Err(TenancyError::Refused(format!("`{new_host}` can't be a tenant domain")).into());
+                return Err(TenancyError::Refused(format!(
+                    "`{new_host}` can't be a tenant domain"
+                ))
+                .into());
             }
             if self.find_domain(&new_host).await?.is_some() {
                 return Err(TenancyError::DomainTaken(new_host).into());
@@ -521,7 +590,10 @@ impl TenantStore {
         let driver = connection.driver();
         let mut statement = Statement::new(driver);
         statement
-            .push(&format!("UPDATE {} SET domain = ", self.table(driver, &self.tenancy.config().domains_table)?))
+            .push(&format!(
+                "UPDATE {} SET domain = ",
+                self.table(driver, &self.tenancy.config().domains_table)?
+            ))
             .bind(val(domain.domain.clone()))
             .push(", kind = ")
             .bind(val(domain.kind.as_str().to_owned()))
@@ -554,7 +626,10 @@ impl TenantStore {
         let driver = connection.driver();
         let mut statement = Statement::new(driver);
         statement
-            .push(&format!("DELETE FROM {} WHERE id = ", self.table(driver, &self.tenancy.config().domains_table)?))
+            .push(&format!(
+                "DELETE FROM {} WHERE id = ",
+                self.table(driver, &self.tenancy.config().domains_table)?
+            ))
             .bind(val(domain.id));
         statement.query(&connection).delete().await?;
         crate::resolver::invalidate_host(&host);
