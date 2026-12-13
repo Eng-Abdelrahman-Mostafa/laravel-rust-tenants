@@ -704,7 +704,7 @@ async fn resources_sync_between_central_and_tenants() {
             .await
             .unwrap();
         sync::pull(&tenancy, &users, &acme, &json!("u1")).await.unwrap();
-        sync::push(&tenancy, &users, &json!("u1"), &[globex.id.clone()]).await.unwrap();
+        sync::push(&tenancy, &users, &json!("u1"), std::slice::from_ref(&globex.id)).await.unwrap();
         assert_eq!(tenant_row(globex.clone()).await.as_deref(), Some("Taylor Otwell"));
 
         // Deleting centrally deletes from the tenants.
