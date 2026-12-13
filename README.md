@@ -54,34 +54,37 @@ crates.io.
 
 ## Features
 
-| Area | What you get |
-| --- | --- |
-| Models | `Tenant` (bigint, string or UUID id, a type, custom columns, a JSON `data` column with an atomic merge API) and `Domain` (several per tenant, typed: frontend, backend, admin, custom). The central migrations ship with the crate. |
-| Context | A task-local current tenant. `run` and `central` are re-entrant and restore the outer context when they return, error, panic or are cancelled. A tenant becomes current only after every bootstrapper succeeds, and the finished bootstrappers are rolled back when a later one fails. |
-| Isolation | Database per tenant (LRU pool registry with a cap), schema per tenant (`search_path`), or PostgreSQL row-level security (`set_config` per session or per transaction, plus a policy generator). |
-| Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. |
-| Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. |
-| Middleware | `InitializeTenancy` (JSON 404 by default, maintenance on every tenant route, universal routes), `PreventAccessFromCentralDomains`, `CentralOnly`. |
-| Events | `TenantCreating/Created/Updated/Deleting/Deleted`, `DomainCreated/Updated/Deleted`, `TenancyInitialized/Bootstrapped/Ended`, `TenantProvisioned/ProvisioningFailed`. |
-| Provisioning | One pipeline (row → database/schema → migrate → seed → hooks) with compensation in reverse on failure. `CREATE DATABASE` runs outside any transaction. A queued `ProvisionTenant` job runs it asynchronously. |
-| Purge | A preview, a typed confirmation, guards against shared buckets, and an ordered, idempotent teardown. |
-| CLI | `tenants:list`, `tenants:migrate`, `tenants:rollback`, `tenants:seed`, `tenants:run`, `tenants:maintenance`, `tenants:purge`. They share selection flags, isolate failures, run with bounded concurrency, print a summary and exit non-zero when any tenant fails. |
-| Scheduling | Per-tenant scheduled commands with a type filter, the tenant's own timezone and per-tenant overlap locks. |
-| Queue | `InTenant` job middleware restores the tenant (its database, cache, files and config) on the worker. Also tenant-scoped unique and overlap keys. |
-| Cache | A `tenant` store namespaced per tenant with versioned flushes (never a global flush), plus an explicit central store. |
-| Files | A per-tenant local root, or a prefix in a shared S3 bucket, or the tenant's own bucket. Fails closed outside a tenant. |
-| Broadcasting | Channel names namespaced by tenant, and fail-closed ownership checks for channel authorization. |
-| Impersonation | Hashed one-time tokens bound to one tenant, plus helpers that save and restore the session state. |
-| Sync | Copies rows between central and tenant tables, with upserts on a shared key. |
-| Testing | Per-run database names, a central-only fresh migrate, cleanup of leftovers by exact pattern, and `with_test_tenant`. |
+| Area | What you get | Tested for real against |
+| --- | --- | --- |
+| Models | `Tenant` (bigint, string or UUID id, a type, custom columns, a JSON `data` column with an atomic merge API) and `Domain` (several per tenant, typed: frontend, backend, admin, custom). The central migrations ship with the crate. | PostgreSQL, MySQL, SQLite |
+| Context | A task-local current tenant. `run` and `central` are re-entrant and restore the outer context when they return, error, panic or are cancelled. A tenant becomes current only after every bootstrapper succeeds, and the finished bootstrappers are rolled back when a later one fails. | PostgreSQL, MySQL, SQLite |
+| Isolation | Database per tenant (LRU pool registry with a cap), schema per tenant (`search_path`), or PostgreSQL row-level security (`set_config` per session or per transaction, plus a policy generator). | Database per tenant: PostgreSQL, MySQL, SQLite. Schema and RLS: PostgreSQL (they are PostgreSQL-only) |
+| Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. | PostgreSQL, MySQL, SQLite |
+| Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. | Domain and header over real HTTP (PostgreSQL); the others in-process |
+| Middleware | `InitializeTenancy` (JSON 404 by default, maintenance on every tenant route, universal routes), `PreventAccessFromCentralDomains`, `CentralOnly`. | Real Axum requests for central, tenant and unknown hosts (PostgreSQL) |
+| Events | `TenantCreating/Created/Updated/Deleting/Deleted`, `DomainCreated/Updated/Deleted`, `TenancyInitialized/Bootstrapped/Ended`, `TenantProvisioned/ProvisioningFailed`. | PostgreSQL |
+| Provisioning | One pipeline (row → database/schema → migrate → seed → hooks) with compensation in reverse on failure. `CREATE DATABASE` runs outside any transaction. A queued `ProvisionTenant` job runs it asynchronously. | PostgreSQL, MySQL, SQLite |
+| Purge | A preview, a typed confirmation, guards against shared buckets, and an ordered, idempotent teardown. | PostgreSQL, MySQL, SQLite; S3 purge against MinIO |
+| CLI | `tenants:list`, `tenants:migrate`, `tenants:rollback`, `tenants:seed`, `tenants:run`, `tenants:maintenance`, `tenants:purge`. They share selection flags, isolate failures, run with bounded concurrency, print a summary and exit non-zero when any tenant fails. | Every command on PostgreSQL, MySQL and SQLite; `tenants:run` as real child processes (PostgreSQL) |
+| Scheduling | Per-tenant scheduled commands with a type filter, the tenant's own timezone and per-tenant overlap locks. | `--tenant-time` with an injected clock and `--without-overlapping` across real processes (PostgreSQL, database cache) |
+| Queue | `InTenant` job middleware restores the tenant (its database, cache, files and config) on the worker. Also tenant-scoped unique and overlap keys. | A real `queue:work` process: database driver on PostgreSQL, and Redis |
+| Cache | A `tenant` store namespaced per tenant with versioned flushes (never a global flush), plus an explicit central store. | Isolation, flushes and locks on the memory store; cross-process locks on the database store |
+| Files | A per-tenant local root, or a prefix in a shared S3 bucket, or the tenant's own bucket. Fails closed outside a tenant. | Local disk; S3 against MinIO |
+| Broadcasting | Channel names namespaced by tenant, and fail-closed ownership checks for channel authorization. | Real `/broadcasting/auth` requests with a signing (Reverb) connection |
+| Impersonation | Hashed one-time tokens bound to one tenant, plus helpers that save and restore the session state. | Tokens: PostgreSQL, MySQL, SQLite. Session state over HTTP: PostgreSQL |
+| Sync | Copies rows between central and tenant tables, with upserts on a shared key. | PostgreSQL, MySQL, SQLite |
+| Testing | Per-run database names, a central-only fresh migrate, cleanup of leftovers by exact pattern, and `with_test_tenant`. | PostgreSQL, MySQL, SQLite |
+
+"Tested for real" means an integration test drives it against that backend or service. See
+[Running the tests](#running-the-tests).
 
 ### Cargo features
 
 | Feature | Default | Enables |
 | --- | --- | --- |
-| `postgres` | yes | PostgreSQL. Required for schema-per-tenant and row-level security. This is the backend the integration tests run against. |
-| `mysql` | no | MySQL and MariaDB (database per tenant). It compiles and passes clippy, but it has no integration tests yet. |
-| `sqlite` | no | SQLite (a file per tenant). It compiles and passes clippy, but it has no integration tests yet. |
+| `postgres` | yes | PostgreSQL. Required for schema-per-tenant and row-level security. |
+| `mysql` | no | MySQL and MariaDB (database per tenant). Integration-tested against MySQL. |
+| `sqlite` | no | SQLite (a file per tenant). Integration-tested with file databases. |
 | `redis` | no | The framework's Redis cache, queue and session drivers. |
 | `s3` | no | S3 disks for tenant files. |
 
@@ -347,6 +350,11 @@ schedule.command(&tenancy::schedule::PerTenant::new("reports:send")
     .command_line()).every_minute();
 ```
 
+`--without-overlapping` keeps its locks in the central cache store. Every scheduled run is a
+separate process, so that store must be one every process shares (database or Redis).
+`tenants:run` refuses `--without-overlapping` when the central store is `memory` or `discard`,
+instead of silently never locking.
+
 ## Queued jobs
 
 ```rust
@@ -365,7 +373,15 @@ impl SendInvoice {
   with every bootstrapper. A job whose tenant was deleted is deleted, not retried.
 - Use `TenantKey::scoped(..)` or `tenancy::queue::unique_key(..)` for `debounce_id` and lock
   names, so tenants can't debounce each other's jobs. `WithoutOverlapping::new(&tenant, key, ttl)`
-  is a per-tenant overlap guard.
+  is a per-tenant overlap guard. A job it holds back is released, and the framework counts a
+  release as a try, so give such jobs `#[job(tries = 5)]` or similar. The default single try
+  fails the job the first time it waits.
+- **The queue lives in central.** Inside a tenant scope the default database connection is the
+  tenant's, so the provider points every framework store that keeps data in a database and names
+  no connection at the central connection: the `database` queue (jobs, failed jobs, batches), the
+  `database` cache store and its locks, `database` sessions and feature flags. A job dispatched
+  inside a tenant is therefore queued where the worker reads it. Set the store's connection
+  yourself to opt out.
 
 ## Cache
 
@@ -389,6 +405,10 @@ gets one of these:
 
 `disk()` returns an error outside a tenant scope. It never falls back to the default disk or to the
 previous tenant's.
+
+Purging a tenant deletes its objects: everything under `tenants/<id>/` in the shared bucket (never
+another tenant's prefix, even one that starts with the same digits), or every object in its own
+bucket. **The tenant's own bucket itself is kept**, emptied. Deleting buckets is left to you.
 
 ## Broadcasting and rate limits
 
@@ -452,14 +472,35 @@ tenancy::sync::pull(&tenancy, &users, &tenant, &json!(id)).await?;    // tenant 
 - **`with_test_tenant(&tenancy, |tenant| ..)`** provisions a tenant, runs the closure, and tears the
   tenant down even when the closure panics.
 
-The crate's own integration tests run against a local PostgreSQL when `pg_isready -h 127.0.0.1`
-succeeds. Otherwise they skip. Set `TENANCY_TEST_POSTGRES_URL` to use another server, or
-`TENANCY_TEST_SKIP_POSTGRES=1` to skip.
+### Running the tests
 
 ```shell
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test                                     # PostgreSQL suites; the others skip
+scripts/test-services.sh up                    # throwaway MySQL, Redis and MinIO
+source target/lrt-services.env
+TENANCY_TEST_STRICT=1 cargo test --all-features
+scripts/test-services.sh down                  # stops them and deletes their data
+cargo clippy --all-targets --all-features -- -D warnings
 ```
+
+- **PostgreSQL** is used when `pg_isready -h 127.0.0.1` succeeds. Set `TENANCY_TEST_POSTGRES_URL`
+  to use another server, or `TENANCY_TEST_SKIP_POSTGRES=1` to skip.
+- **MySQL** runs when `TENANCY_TEST_MYSQL_URL` is set (a server URL, no database). **SQLite** always
+  runs with the `sqlite` feature, with file databases in a per-run temp directory.
+- **Redis** (the queue worker test) needs `TENANCY_TEST_REDIS_URL` and the `redis` feature.
+- **S3** needs `TENANCY_TEST_S3_ENDPOINT`, `TENANCY_TEST_S3_KEY` and `TENANCY_TEST_S3_SECRET` and the
+  `s3` feature. Point them only at a throwaway server: the test creates and deletes `lrt-*`
+  buckets.
+- `scripts/test-services.sh up` starts each server as a plain user process on a free port, with its
+  data in a temp directory. It installs nothing and starts no system service. It writes the
+  variables above to `target/lrt-services.env`.
+- **`TENANCY_TEST_STRICT=1`** turns every skip into a failure, and fails unless all features are
+  on. A green strict run means every suite ran.
+- `tests/process.rs` has no libtest harness: the binary is both the test driver and the
+  application that `tenants:run` and `queue:work` start as child processes.
+
+CI (`.github/workflows/ci.yml`) runs the strict suite against PostgreSQL, MySQL, Redis and MinIO
+service containers.
 
 ## Differences from stancl/tenancy
 
