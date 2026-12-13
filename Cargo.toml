@@ -47,3 +47,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-
 [[example]]
 name = "minimal"
 path = "examples/minimal/main.rs"
+
+# Has its own `main`: the binary is both the test driver and the application that `tenants:run`
+# and `queue:work` start as separate processes.
+[[test]]
+name = "process"
+harness = false
