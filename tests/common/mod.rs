@@ -13,7 +13,7 @@ use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
 use tenancy::{Tenancy, TenancyBuilder, TenancyConfig, TenancyServiceProvider};
 
-laravel::db::migrations!(fn tenant_migrations = "tests/fixtures/tenant_migrations");
+laravel::db::migrations!(pub fn tenant_migrations = "tests/fixtures/tenant_migrations");
 
 /// The server URL without a database, from `TENANCY_TEST_POSTGRES_URL` or the local socket user.
 pub fn server_url() -> String {
