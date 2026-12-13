@@ -1,0 +1,197 @@
+//! Integration tests against a local PostgreSQL server (skipped when there is none).
+
+mod common;
+
+use std::sync::Arc;
+
+use laravel::testing::prelude::*;
+use tenancy::middleware::{CentralOnly, InitializeTenancy};
+use tenancy::provision::Provisioner;
+use tenancy::{DomainKind, Maintenance, Tenancy, Tenant, TenantId};
+
+async fn note_bodies() -> Vec<String> {
+    let rows = laravel::db::manager()
+        .default_connection()
+        .unwrap()
+        .query("SELECT body FROM notes ORDER BY id")
+        .select()
+        .await
+        .unwrap();
+    rows.iter().map(|row| row.try_get::<String>("body").unwrap()).collect()
+}
+
+async fn add_note(body: &str) {
+    laravel::db::manager()
+        .default_connection()
+        .unwrap()
+        .query("INSERT INTO notes (body) VALUES ($1)")
+        .bind(body.to_owned())
+        .insert()
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn database_per_tenant_isolates_and_restores() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("dbpt", common::default_tenancy).create();
+    common::with_central(&app, "dbpt", async |tenancy: Tenancy| {
+        let provisioner = Provisioner::new(tenancy.clone());
+        let acme = provisioner
+            .provision_with_domains(
+                Tenant::new(0).with_type("school").with("plan", "pro"),
+                vec![("acme.test".into(), DomainKind::Frontend, true), ("api.acme.test".into(), DomainKind::Backend, false)],
+            )
+            .await
+            .unwrap();
+        let globex = provisioner.provision(Tenant::new(0)).await.unwrap();
+        assert_ne!(acme.id, globex.id);
+        assert!(matches!(acme.id, TenantId::Int(id) if id > 0));
+
+        tenancy.run(acme.clone(), add_note("acme note")).await.unwrap();
+        tenancy.run(globex.clone(), add_note("globex note")).await.unwrap();
+
+        // Each tenant sees only its own rows, including when scopes nest.
+        let nested = tenancy
+            .run(acme.clone(), {
+                let tenancy = tenancy.clone();
+                let globex = globex.clone();
+                async move {
+                    let outer = note_bodies().await;
+                    let inner = tenancy.run(globex, note_bodies()).await.unwrap();
+                    let back = note_bodies().await;
+                    (outer, inner, back)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(nested.0, ["acme note"]);
+        assert_eq!(nested.1, ["globex note"]);
+        assert_eq!(nested.2, ["acme note"]);
+
+        // Central context has no `notes` table at all.
+        let central_has_notes = tenancy
+            .central(async { laravel::db::manager().default_connection().unwrap().schema().has_table("notes").await })
+            .await
+            .unwrap();
+        assert!(!central_has_notes);
+
+        // The store round-trips the type, data and domains.
+        let stored = tenancy.store().find_or_fail(&acme.id).await.unwrap();
+        assert_eq!(stored.tenant_type.as_deref(), Some("school"));
+        assert_eq!(stored.get::<String>("plan").as_deref(), Some("pro"));
+        let domains = tenancy.store().domains(&acme.id).await.unwrap();
+        assert_eq!(domains.len(), 2);
+        assert!(domains[0].is_primary);
+        assert_eq!(tenancy.store().find_by_domain("API.ACME.TEST").await.unwrap().unwrap().id, acme.id);
+
+        // Atomic data patches keep other keys and remove nulls.
+        let mut patch = serde_json::Map::new();
+        patch.insert("seats".into(), 30.into());
+        patch.insert("plan".into(), serde_json::Value::Null);
+        tenancy.store().merge_data(&acme.id, patch).await.unwrap();
+        let patched = tenancy.store().find_or_fail(&acme.id).await.unwrap();
+        assert_eq!(patched.get::<i64>("seats"), Some(30));
+        assert!(!patched.data.contains_key("plan"));
+
+        // Migrating again is a no-op.
+        assert!(tenancy.migrate(acme.clone()).await.unwrap().migrations.is_empty());
+
+        // Leases end with their scope.
+        assert_eq!(tenancy.registry().leases("tenancy_db_1"), 0);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_provisioning_compensates() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("comp", common::default_tenancy).create();
+    common::with_central(&app, "comp", async |tenancy: Tenancy| {
+        let result = Provisioner::new(tenancy.clone())
+            .hook("explode", |_tenant| Box::pin(async { Err(laravel::Error::msg("hook failed")) }))
+            .provision(Tenant::new(0))
+            .await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("`explode`"), "{message}");
+        assert!(message.contains("compensated: [seed, migrate, database, tenant_row]"), "{message}");
+        assert!(tenancy.store().all(None).await.unwrap().is_empty());
+        let leftovers = tenancy.admin().databases_with_prefix("lrt_t").await.unwrap();
+        let suffix = format!("_comp{}", tenancy::testing::database_suffix());
+        assert!(leftovers.iter().all(|name| !name.ends_with(&suffix)), "{leftovers:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn middleware_identifies_tenants_and_fails_closed() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("http", common::default_tenancy)
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route
+                    .middleware(InitializeTenancy::new())
+                    .group(|route| {
+                        route.get("/whoami", async || {
+                            let id = tenancy::current_id().map(|id| id.to_string()).unwrap_or_default();
+                            let notes = note_bodies().await;
+                            Json(json!({ "tenant": id, "notes": notes }))
+                        });
+                    });
+                route.middleware(CentralOnly::new()).group(|route| {
+                    route.get("/signup", async || {
+                        Json(json!({ "tenant": tenancy::current_id().map(|id| id.to_string()) }))
+                    });
+                });
+            });
+        })
+        .create();
+    let app = Arc::new(app);
+    let client = Arc::clone(&app);
+    common::with_central(&app, "http", async move |tenancy: Tenancy| {
+        let acme = Provisioner::new(tenancy.clone())
+            .provision_with_domains(Tenant::new(0), vec![("acme.test".into(), DomainKind::Frontend, true)])
+            .await
+            .unwrap();
+        tenancy.run(acme.clone(), add_note("hello")).await.unwrap();
+
+        let response = client.get("http://acme.test/whoami").await;
+        response.assert_status(200);
+        assert_eq!(response.json(), json!({ "tenant": acme.id.to_string(), "notes": ["hello"] }));
+
+        let missing = client.get("http://nobody.test/whoami").await;
+        missing.assert_status(404);
+        assert_eq!(missing.json(), json!({ "message": "Tenant not found." }));
+
+        // Central routes refuse tenant hosts, and tenant routes refuse central hosts.
+        client.get("http://acme.test/signup").await.assert_status(404);
+        let central = client.get("http://central.test/signup").await;
+        central.assert_status(200);
+        assert_eq!(central.json(), json!({ "tenant": null }));
+        client.get("http://central.test/whoami").await.assert_status(404);
+
+        // Maintenance applies to every tenant route, with a bypass secret.
+        let mut down = acme.clone();
+        down.set_maintenance(Some(Maintenance {
+            message: Some("Upgrading".into()),
+            retry_after: Some(60),
+            secret: Some("let-me-in".into()),
+        }));
+        tenancy.store().save(&down).await.unwrap();
+        let blocked = client.get("http://acme.test/whoami").await;
+        blocked.assert_status(503);
+        assert_eq!(blocked.header("retry-after"), Some("60"));
+        client
+            .get("http://acme.test/whoami")
+            .header("x-tenancy-bypass", "let-me-in")
+            .await
+            .assert_status(200);
+    })
+    .await;
+}
