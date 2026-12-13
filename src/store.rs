@@ -280,6 +280,9 @@ impl TenantStore {
             statement.bind(value);
         }
         statement.push(", CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)");
+        if auto_id && !matches!(driver, Driver::MySql | Driver::MariaDb) {
+            statement.push(" RETURNING id");
+        }
         if auto_id {
             let id = statement
                 .query(&connection)
@@ -466,6 +469,9 @@ impl TenantStore {
             .push(", ")
             .bind(val(is_primary))
             .push(", CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)");
+        if !matches!(driver, Driver::MySql | Driver::MariaDb) {
+            statement.push(" RETURNING id");
+        }
         let domain_id = statement.query(&connection).insert_returning_id().await?.unwrap_or_default();
         let domain = Domain {
             id: domain_id,

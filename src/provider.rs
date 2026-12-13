@@ -6,7 +6,6 @@ use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
-use crate::bootstrap::{ConfigOverrides, DatabasePerTenant, LogContext};
 use crate::config::TenancyConfig;
 use crate::error::Result;
 use crate::id::TenantId;
@@ -47,21 +46,18 @@ impl Default for TenancyServiceProvider {
 }
 
 impl TenancyServiceProvider {
-    /// The default bootstrappers: [`DatabasePerTenant`], [`ConfigOverrides`] and [`LogContext`].
+    /// The default bootstrappers for the configured isolation
+    /// ([`TenancyBuilder::default_bootstrappers`]).
     #[must_use]
     pub fn new() -> Self {
         Self {
-            configure: Arc::new(|tenancy| {
-                tenancy
-                    .bootstrapper(DatabasePerTenant::new())
-                    .bootstrapper(ConfigOverrides::new())
-                    .bootstrapper(LogContext)
-            }),
+            configure: Arc::new(TenancyBuilder::default_bootstrappers),
             migrations: true,
         }
     }
 
-    /// Choose the bootstrappers (and anything else on the builder). Replaces the defaults.
+    /// Configure the service: bootstrappers, tenant migrations, seeders. Replaces the defaults;
+    /// start with `.default_bootstrappers()` to keep them.
     #[must_use]
     pub fn bootstrappers(mut self, configure: impl Fn(TenancyBuilder) -> TenancyBuilder + Send + Sync + 'static) -> Self {
         self.configure = Arc::new(configure);

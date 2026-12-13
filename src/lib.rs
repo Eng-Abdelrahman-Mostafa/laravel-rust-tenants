@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod admin;
 pub mod bootstrap;
 pub mod commands;
 pub mod config;
@@ -20,14 +21,17 @@ pub mod error;
 pub mod events;
 pub mod id;
 pub mod middleware;
+pub mod migrate;
 pub mod migrations;
 pub mod model;
 pub mod provider;
+pub mod provision;
 pub mod registry;
 pub mod resolver;
 pub mod signing;
 pub mod sql;
 pub mod store;
+pub mod testing;
 mod tenancy;
 
 pub use bootstrap::{Bootstrapper, Scope};

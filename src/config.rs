@@ -28,9 +28,28 @@ pub enum OnRegistryFull {
     Error,
 }
 
+/// How tenant data is isolated in the database. Provisioning, purging and the migration commands
+/// follow it, and [`TenancyBuilder::default_bootstrappers`](crate::TenancyBuilder::default_bootstrappers)
+/// picks the matching bootstrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Isolation {
+    /// One database per tenant (`TENANCY_ISOLATION=database`). Default.
+    #[default]
+    Database,
+    /// One PostgreSQL schema per tenant in a shared database (`schema`).
+    Schema,
+    /// One shared database, rows isolated by PostgreSQL row-level security (`rls`). Tenant
+    /// migrations run once, on the shared database.
+    RowLevelSecurity,
+    /// The package doesn't isolate the database (`none`); the application scopes its queries.
+    None,
+}
+
 /// Database isolation settings.
 #[derive(Debug, Clone)]
 pub struct DatabaseSettings {
+    /// The isolation strategy.
+    pub isolation: Isolation,
     /// The connection whose settings tenant connections copy (host, credentials, options). `None`
     /// uses the central connection.
     pub template_connection: Option<String>,
@@ -56,6 +75,7 @@ pub struct DatabaseSettings {
 impl Default for DatabaseSettings {
     fn default() -> Self {
         Self {
+            isolation: Isolation::Database,
             template_connection: None,
             database_prefix: "tenant_".into(),
             database_suffix: String::new(),
@@ -185,6 +205,14 @@ impl TenancyConfig {
         config.central_connection = env.get("TENANCY_CENTRAL_CONNECTION");
         if let Some(columns) = env.get::<String>("TENANCY_CUSTOM_COLUMNS") {
             config.custom_columns = split_list(&columns);
+        }
+        if let Some(isolation) = env.get::<String>("TENANCY_ISOLATION") {
+            config.database.isolation = match isolation.to_ascii_lowercase().as_str() {
+                "schema" => Isolation::Schema,
+                "rls" | "row_level_security" => Isolation::RowLevelSecurity,
+                "none" => Isolation::None,
+                _ => Isolation::Database,
+            };
         }
         config.database.template_connection = env.get("TENANCY_TEMPLATE_CONNECTION");
         if let Some(prefix) = env.get("TENANCY_DB_PREFIX") {

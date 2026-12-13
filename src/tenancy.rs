@@ -25,6 +25,7 @@ pub struct Tenancy {
 
 struct Inner {
     config: TenancyConfig,
+    schema: crate::migrate::TenantSchema,
     bootstrappers: Vec<Arc<dyn Bootstrapper>>,
     registry: ConnectionRegistry,
     central_connection: OnceLock<String>,
@@ -45,6 +46,7 @@ static GLOBAL: OnceLock<Tenancy> = OnceLock::new();
 /// Builds a [`Tenancy`].
 pub struct TenancyBuilder {
     config: TenancyConfig,
+    schema: crate::migrate::TenantSchema,
     bootstrappers: Vec<Arc<dyn Bootstrapper>>,
     backend: Option<Arc<dyn PoolBackend>>,
     central_connection: Option<String>,
@@ -57,6 +59,57 @@ impl std::fmt::Debug for TenancyBuilder {
 }
 
 impl TenancyBuilder {
+    /// The configuration being built with.
+    #[must_use]
+    pub fn config(&self) -> &TenancyConfig {
+        &self.config
+    }
+
+    /// Append the bootstrappers that match the configured
+    /// [`Isolation`](crate::config::Isolation), then [`ConfigOverrides`](crate::bootstrap::ConfigOverrides)
+    /// and [`LogContext`](crate::bootstrap::LogContext).
+    #[must_use]
+    pub fn default_bootstrappers(self) -> Self {
+        use crate::bootstrap::{ConfigOverrides, DatabasePerTenant, LogContext, RowLevelSecurity, SchemaPerTenant};
+        use crate::config::Isolation;
+        let builder = match self.config.database.isolation {
+            Isolation::Database => self.bootstrapper(DatabasePerTenant::new()),
+            Isolation::Schema => self.bootstrapper(SchemaPerTenant::new()),
+            Isolation::RowLevelSecurity => self.bootstrapper(RowLevelSecurity::new()),
+            Isolation::None => self,
+        };
+        builder.bootstrapper(ConfigOverrides::new()).bootstrapper(LogContext)
+    }
+
+    /// Set the tenant migrations.
+    #[must_use]
+    pub fn tenant_migrations(mut self, migrations: laravel::db::Migrations) -> Self {
+        self.schema = self.schema.migrations(migrations);
+        self
+    }
+
+    /// Add a tenant seeder.
+    #[must_use]
+    pub fn seeder(
+        mut self,
+        name: &str,
+        seeder: impl Fn() -> crate::migrate::BoxFuture<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.schema = self.schema.seeder(name, seeder);
+        self
+    }
+
+    /// Register the reverse of a tenant migration, for `tenants:rollback`.
+    #[must_use]
+    pub fn down(
+        mut self,
+        migration: &str,
+        down: impl Fn(laravel::db::Connection) -> crate::migrate::BoxFuture<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.schema = self.schema.down(migration, down);
+        self
+    }
+
     /// Append a bootstrapper. Bootstrappers run in the order they're added.
     #[must_use]
     pub fn bootstrapper(mut self, bootstrapper: impl Bootstrapper) -> Self {
@@ -101,6 +154,7 @@ impl TenancyBuilder {
         Tenancy {
             inner: Arc::new(Inner {
                 config: self.config,
+                schema: self.schema,
                 bootstrappers: self.bootstrappers,
                 registry,
                 central_connection,
@@ -116,6 +170,7 @@ impl Tenancy {
     pub fn builder(config: TenancyConfig) -> TenancyBuilder {
         TenancyBuilder {
             config,
+            schema: crate::migrate::TenantSchema::default(),
             bootstrappers: Vec::new(),
             backend: None,
             central_connection: None,
@@ -126,6 +181,18 @@ impl Tenancy {
     #[must_use]
     pub fn config(&self) -> &TenancyConfig {
         &self.inner.config
+    }
+
+    /// The tenant migrations, seeders and downs.
+    #[must_use]
+    pub fn schema(&self) -> &crate::migrate::TenantSchema {
+        &self.inner.schema
+    }
+
+    /// Database administration (create/drop tenant databases and schemas).
+    #[must_use]
+    pub fn admin(&self) -> crate::admin::DatabaseAdmin {
+        crate::admin::DatabaseAdmin::new(self.clone())
     }
 
     /// The connection registry.

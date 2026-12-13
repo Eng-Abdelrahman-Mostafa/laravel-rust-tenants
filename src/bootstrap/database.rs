@@ -217,20 +217,28 @@ pub fn database_connection_config(tenancy: &Tenancy, tenant: &Tenant, template: 
 }
 
 /// The connection config of `tenant`'s schema: the template plus `SET search_path` on every new
-/// physical connection.
+/// physical connection. The search path holds only the tenant schema plus `shared` schemas.
 ///
 /// # Errors
 ///
 /// Fails when the template isn't PostgreSQL or the schema name is invalid.
-pub fn schema_connection_config(tenancy: &Tenancy, tenant: &Tenant, template: Option<&str>) -> Result<ConnectionConfig, TenancyError> {
+pub fn schema_connection_config(
+    tenancy: &Tenancy,
+    tenant: &Tenant,
+    template: Option<&str>,
+    shared: &[String],
+) -> Result<ConnectionConfig, TenancyError> {
     let config = template_config(tenancy, template)?;
     if dialect(&config)? != Dialect::Postgres {
         return Err(TenancyError::Unsupported(
             "schema-per-tenant needs PostgreSQL; on MySQL a schema is a database, use DatabasePerTenant".into(),
         ));
     }
-    let schema = quote_identifier(laravel::db::Driver::Postgres, &schema_name(tenancy, tenant)?)?;
-    let config = config.initialize(trusted(format!("SET search_path TO {schema}, public")));
+    let mut path = vec![quote_identifier(laravel::db::Driver::Postgres, &schema_name(tenancy, tenant)?)?];
+    for schema in shared {
+        path.push(quote_identifier(laravel::db::Driver::Postgres, schema)?);
+    }
+    let config = config.initialize(trusted(format!("SET search_path TO {}", path.join(", "))));
     Ok(pool_config(tenancy, config))
 }
 
@@ -313,11 +321,17 @@ impl Bootstrapper for DatabasePerTenant {
 /// One PostgreSQL schema per tenant, in a shared database.
 ///
 /// Registers `tenancy_schema_<id>`, a copy of the template whose connections run
-/// `SET search_path TO "<schema>", public` once when opened, so the tenant's queries resolve
-/// unqualified tables in its schema first.
+/// `SET search_path TO "<schema>"` once when opened, so the tenant's unqualified tables resolve in
+/// its schema only.
+///
+/// `public` is deliberately **not** on the path: the framework's migrator looks for its
+/// `migrations` table on the whole search path, so a central `public.migrations` would make every
+/// tenant look migrated. Add shared schemas (for extensions or lookup tables) with
+/// [`shared_schema`](Self::shared_schema) only if they hold no `migrations` table.
 #[derive(Debug, Clone, Default)]
 pub struct SchemaPerTenant {
     template: Option<String>,
+    shared: Vec<String>,
 }
 
 impl SchemaPerTenant {
@@ -333,6 +347,13 @@ impl SchemaPerTenant {
         self.template = Some(connection.into());
         self
     }
+
+    /// Append a schema to the search path after the tenant's.
+    #[must_use]
+    pub fn shared_schema(mut self, schema: impl Into<String>) -> Self {
+        self.shared.push(schema.into());
+        self
+    }
 }
 
 #[async_trait]
@@ -343,7 +364,7 @@ impl Bootstrapper for SchemaPerTenant {
 
     async fn bootstrap(&self, tenant: &Tenant, scope: &mut Scope) -> Result<()> {
         let tenancy = scope.tenancy().clone();
-        let config = schema_connection_config(&tenancy, tenant, self.template.as_deref())?;
+        let config = schema_connection_config(&tenancy, tenant, self.template.as_deref(), &self.shared)?;
         let name = schema_connection_name(tenant);
         let lease = tenancy.registry().acquire(&name, || config)?;
         scope.insert(lease);
