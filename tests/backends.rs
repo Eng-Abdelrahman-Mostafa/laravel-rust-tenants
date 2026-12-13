@@ -215,6 +215,16 @@ async fn isolation(backend: Backend, label: &str) {
             .unwrap();
         let name = tenancy::bootstrap::database::database_name(&tenancy, &globex).unwrap();
         assert!(!tenancy.admin().database_exists(&name).await.unwrap());
+        if backend == Backend::Sqlite {
+            // No WAL or shared-memory file is left behind either.
+            let left: Vec<String> = std::fs::read_dir(common::sqlite_dir())
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|file| file.starts_with(&name))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
         assert!(store.find(&globex.id).await.unwrap().is_none());
         assert_eq!(tenancy.run(acme.clone(), bodies()).await.unwrap(), ["acme"]);
     })

@@ -19,6 +19,9 @@ All notable changes to this project are documented here. The format follows
   extension as part of the name).
 - `Tenancy::run` and `Tenancy::central` copied the caller's future through several wrappers, so a
   large future (an S3 call) overflowed a 2 MiB stack in debug builds. They now box it once.
+- Dropping a SQLite tenant database (purge, teardown) removed the `.sqlite` file but left its
+  `-wal` and `-shm` files, and the WAL can still hold the tenant's rows. All companion files are
+  now removed.
 - `cleanup_leftovers` treated a live test process of another user as dead (`kill -0` fails with
   "Operation not permitted") and could drop its databases.
 

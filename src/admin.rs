@@ -130,9 +130,16 @@ impl DatabaseAdmin {
         validate_identifier(name)?;
         match self.dialect()? {
             Dialect::Sqlite => {
+                // The database is the file plus its WAL, shared-memory and rollback-journal
+                // companions; the WAL can still hold committed rows, so they all go.
                 let path = self.sqlite_path(name)?;
-                if path.exists() {
-                    std::fs::remove_file(path).map_err(laravel::Error::from)?;
+                for suffix in ["", "-wal", "-shm", "-journal"] {
+                    let mut file = path.clone().into_os_string();
+                    file.push(suffix);
+                    let file = std::path::PathBuf::from(file);
+                    if file.exists() {
+                        std::fs::remove_file(file).map_err(laravel::Error::from)?;
+                    }
                 }
                 Ok(())
             }
