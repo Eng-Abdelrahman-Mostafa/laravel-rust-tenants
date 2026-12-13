@@ -45,7 +45,11 @@ pub struct TenantSchema {
     pub(crate) migrations: Option<Arc<Migrations>>,
     pub(crate) seeders: Vec<(String, Seeder)>,
     pub(crate) downs: HashMap<String, Down>,
+    pub(crate) hooks: Vec<(String, Hook)>,
 }
+
+/// A provisioning hook registered on the builder; runs inside the new tenant's scope.
+pub type Hook = Arc<dyn Fn(Arc<Tenant>) -> BoxFuture<()> + Send + Sync>;
 
 impl std::fmt::Debug for TenantSchema {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,6 +57,7 @@ impl std::fmt::Debug for TenantSchema {
             .field("migrations", &self.migrations.is_some())
             .field("seeders", &self.seeders.iter().map(|(name, _)| name).collect::<Vec<_>>())
             .field("downs", &self.downs.keys().collect::<Vec<_>>())
+            .field("hooks", &self.hooks.iter().map(|(name, _)| name).collect::<Vec<_>>())
             .finish()
     }
 }
@@ -69,6 +74,14 @@ impl TenantSchema {
     #[must_use]
     pub fn seeder(mut self, name: &str, seeder: impl Fn() -> BoxFuture<()> + Send + Sync + 'static) -> Self {
         self.seeders.push((name.to_owned(), Arc::new(seeder)));
+        self
+    }
+
+    /// Add a provisioning hook, run by every [`Provisioner`](crate::provision::Provisioner) after
+    /// the seeders, inside the new tenant's scope.
+    #[must_use]
+    pub fn provision_hook(mut self, name: &str, hook: impl Fn(Arc<Tenant>) -> BoxFuture<()> + Send + Sync + 'static) -> Self {
+        self.hooks.push((name.to_owned(), Arc::new(hook)));
         self
     }
 

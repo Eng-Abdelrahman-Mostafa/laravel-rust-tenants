@@ -141,7 +141,7 @@ impl ProvisionStep for Seed {
     }
 }
 
-type Hook = Arc<dyn Fn(Arc<Tenant>) -> BoxFuture<()> + Send + Sync>;
+use crate::migrate::Hook;
 
 struct HookStep {
     name: String,
@@ -184,13 +184,20 @@ impl std::fmt::Debug for Provisioner {
 }
 
 impl Provisioner {
-    /// The default pipeline: row, database, migrate, seed.
+    /// The default pipeline: row, database, migrate, seed, then the hooks registered on the
+    /// builder with [`TenancyBuilder::provision_hook`](crate::TenancyBuilder::provision_hook).
     #[must_use]
     pub fn new(tenancy: Tenancy) -> Self {
-        Self {
-            tenancy,
-            steps: vec![Arc::new(TenantRow), Arc::new(Database), Arc::new(Migrate), Arc::new(Seed)],
+        let mut steps: Vec<Arc<dyn ProvisionStep>> =
+            vec![Arc::new(TenantRow), Arc::new(Database), Arc::new(Migrate), Arc::new(Seed)];
+        for (name, hook) in &tenancy.schema().hooks {
+            steps.push(Arc::new(HookStep {
+                name: name.clone(),
+                run: Arc::clone(hook),
+                compensate: None,
+            }));
         }
+        Self { tenancy, steps }
     }
 
     /// Append a step.
@@ -283,5 +290,60 @@ impl Provisioner {
         })
         .await;
         Ok(context.tenant)
+    }
+}
+
+/// A queued job that provisions a tenant with the default pipeline (and the builder's hooks), for
+/// sign-up flows that shouldn't wait for `CREATE DATABASE` and migrations.
+///
+/// ```ignore
+/// ProvisionTenant::new(Tenant::new(0).with("name", "Acme"))
+///     .domain("acme.example.com", DomainKind::Frontend, true)
+///     .dispatch()
+///     .await?;
+/// ```
+///
+/// Listen for [`TenantProvisioned`](crate::events::TenantProvisioned) or
+/// [`TenantProvisioningFailed`](crate::events::TenantProvisioningFailed) to react. A failed run has
+/// already compensated, so a retry starts from scratch.
+#[derive(laravel::queue::Queueable)]
+pub struct ProvisionTenant {
+    /// The tenant to create.
+    pub tenant: Tenant,
+    /// Domains to attach: host, kind, primary.
+    pub domains: Vec<(String, String, bool)>,
+}
+
+impl ProvisionTenant {
+    /// Provision `tenant` with no domains.
+    #[must_use]
+    pub fn new(tenant: Tenant) -> Self {
+        Self {
+            tenant,
+            domains: Vec::new(),
+        }
+    }
+
+    /// Attach a domain.
+    #[must_use]
+    pub fn domain(mut self, host: &str, kind: DomainKind, primary: bool) -> Self {
+        self.domains.push((host.to_owned(), kind.as_str().to_owned(), primary));
+        self
+    }
+}
+
+#[laravel::queue::job]
+impl ProvisionTenant {
+    async fn handle(self) -> Result<()> {
+        let tenancy = Tenancy::current_instance().await?;
+        let domains = self
+            .domains
+            .into_iter()
+            .map(|(host, kind, primary)| (host, DomainKind::parse(&kind), primary))
+            .collect();
+        Provisioner::new(tenancy)
+            .provision_with_domains(self.tenant, domains)
+            .await
+            .map(|_| ())
     }
 }

@@ -195,3 +195,69 @@ async fn middleware_identifies_tenants_and_fails_closed() {
     })
     .await;
 }
+
+#[derive(laravel::queue::Queueable)]
+pub struct WriteNote {
+    pub tenant: tenancy::queue::TenantKey,
+    pub body: String,
+}
+
+#[laravel::queue::job]
+impl WriteNote {
+    fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
+        tenancy::queue::InTenant(self.tenant.clone())
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        assert_eq!(tenancy::current_id(), self.tenant.0, "the job runs in its tenant");
+        add_note(&self.body).await;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_restore_their_tenant_and_provisioning_can_be_queued() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("queue", common::default_tenancy).create();
+    common::with_central(&app, "queue", async |tenancy: Tenancy| {
+        use tenancy::provision::ProvisionTenant;
+        use tenancy::queue::TenantKey;
+
+        ProvisionTenant::new(Tenant::new(0).with("name", "Acme"))
+            .domain("acme.test", DomainKind::Frontend, true)
+            .dispatch()
+            .await
+            .unwrap();
+        let acme = tenancy.store().find_by_domain("acme.test").await.unwrap().expect("provisioned by the job");
+        let globex = Provisioner::new(tenancy.clone()).provision(Tenant::new(0)).await.unwrap();
+
+        // Dispatched inside a tenant: the key defaults to the current tenant.
+        tenancy
+            .run(acme.clone(), async {
+                WriteNote {
+                    tenant: TenantKey::current(),
+                    body: "from acme".into(),
+                }
+                .dispatch()
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        // Dispatched centrally for another tenant.
+        WriteNote {
+            tenant: TenantKey::tenant(globex.id.clone()),
+            body: "for globex".into(),
+        }
+        .dispatch()
+        .await
+        .unwrap();
+
+        assert_eq!(tenancy.run(acme.clone(), note_bodies()).await.unwrap(), ["from acme"]);
+        assert_eq!(tenancy.run(globex.clone(), note_bodies()).await.unwrap(), ["for globex"]);
+        assert_eq!(TenantKey::tenant(7).scoped("post:1"), "tenant:7:post:1");
+    })
+    .await;
+}

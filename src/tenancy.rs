@@ -99,6 +99,18 @@ impl TenancyBuilder {
         self
     }
 
+    /// Add a provisioning hook that every provisioning run (including queued ones) executes
+    /// inside the new tenant's scope, after the seeders.
+    #[must_use]
+    pub fn provision_hook(
+        mut self,
+        name: &str,
+        hook: impl Fn(Arc<Tenant>) -> crate::migrate::BoxFuture<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.schema = self.schema.provision_hook(name, hook);
+        self
+    }
+
     /// Register the reverse of a tenant migration, for `tenants:rollback`.
     #[must_use]
     pub fn down(
