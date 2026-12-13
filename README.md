@@ -23,7 +23,7 @@ Application::configure()
     .run()
 ```
 
-The crate is published as `laravel-rust-tenants`. Its library is named `tenancy`, so you write
+The package is named `laravel-rust-tenants`. Its library is named `tenancy`, so you write
 `use tenancy::...`. The names `laravel-tenancy` and `laravel-rust-tenancy` were already taken on
 crates.io.
 
@@ -79,9 +79,9 @@ crates.io.
 
 | Feature | Default | Enables |
 | --- | --- | --- |
-| `postgres` | yes | PostgreSQL. Required for schema-per-tenant and row-level security. |
-| `mysql` | no | MySQL and MariaDB (database per tenant). |
-| `sqlite` | no | SQLite (a file per tenant). |
+| `postgres` | yes | PostgreSQL. Required for schema-per-tenant and row-level security. This is the backend the integration tests run against. |
+| `mysql` | no | MySQL and MariaDB (database per tenant). It compiles and passes clippy, but it has no integration tests yet. |
+| `sqlite` | no | SQLite (a file per tenant). It compiles and passes clippy, but it has no integration tests yet. |
 | `redis` | no | The framework's Redis cache, queue and session drivers. |
 | `s3` | no | S3 disks for tenant files. |
 
@@ -493,6 +493,8 @@ closest sound thing:
   `TENANCY_TENANT` set, instead of calling the command in-process.
 - **The S3 disk has no prefix option.** `TenantDisk` applies the tenant prefix itself. The raw
   disk (`TenantDisk::raw`) is unprefixed.
+- **Ids must map one-to-one onto identifiers.** String ids are limited to `[a-z0-9-]`, so a
+  tenant's database, schema and directory names can never collide with another tenant's.
 - **Migrations are forward-only.** Rollback needs explicit `down` functions registered with the
   builder, and refuses when one is missing.
 - **Cache stores have no atomic compare-and-delete.** Releasing a tenant-store lock checks the
@@ -500,8 +502,11 @@ closest sound thing:
   wrapper doesn't offer, so rate limits use the central store with tenant-namespaced keys.
 - **`Auth` is generic over the application's user model.** Impersonation therefore stops at a
   redeemed token plus session state, and the application performs `auth.login` and `logout`.
-- **Trusted hosts.** Domain identification trusts the `Host` header the framework reports. Behind
-  a proxy, configure the framework's trusted proxies so the header can't be spoofed.
+- **Trusted hosts.** In production the framework's `TrustHosts` middleware answers `400` for any
+  host outside `APP_URL` and the list given to `middleware.trust_hosts([..])`. Subdomain tenants
+  work with `"*.example.com"`. A tenant's own custom domain must be in that list too, and the list
+  is fixed at startup, so custom domains added at runtime need a redeploy or a restart with an
+  updated list.
 
 ## License
 
