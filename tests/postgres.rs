@@ -389,6 +389,16 @@ async fn purge_previews_confirms_and_tears_down() {
         assert_eq!(plan.domains.len(), 1);
         assert!(plan.lines().iter().any(|line| line.contains("doomed.test")));
 
+        // A tampered plan is never acted on: purge rebuilds the plan and refuses a mismatch.
+        let mut tampered = plan.clone();
+        tampered.database = Some(tenancy::admin::Created::Database("postgres".into()));
+        assert!(
+            purge::purge(&tenancy, &tampered, &acme.id.to_string())
+                .await
+                .is_err()
+        );
+        assert!(tenancy.admin().database_exists("postgres").await.unwrap());
+
         // Wrong confirmation: nothing happens.
         assert!(purge::purge(&tenancy, &plan, "yes").await.is_err());
         assert!(tenancy.store().find(&acme.id).await.unwrap().is_some());

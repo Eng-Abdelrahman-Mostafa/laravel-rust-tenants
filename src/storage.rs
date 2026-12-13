@@ -62,12 +62,40 @@ pub fn target(tenancy: &Tenancy, tenant: &Tenant) -> Result<StorageTarget> {
         .and_then(|bucket| bucket.as_str())
         .filter(|bucket| !bucket.is_empty());
     Ok(match own_bucket {
-        Some(bucket) => StorageTarget::OwnBucket(bucket.to_owned()),
+        Some(bucket) => {
+            if let Some(reason) = reserved_bucket(tenancy, bucket) {
+                return Err(TenancyError::Refused(format!(
+                    "tenant {} names the bucket `{bucket}` as its own, but {reason}",
+                    tenant.id
+                ))
+                .into());
+            }
+            StorageTarget::OwnBucket(bucket.to_owned())
+        }
         None => StorageTarget::SharedBucket {
             bucket: s3,
             prefix: format!("{}/{fragment}", settings.shared_prefix.trim_matches('/')),
         },
     })
+}
+
+/// Why `bucket` can't be a tenant's own bucket: it is the central bucket, or the bucket of a
+/// configured disk (including the shared tenant bucket). `None` when it is free.
+#[must_use]
+pub fn reserved_bucket(tenancy: &Tenancy, bucket: &str) -> Option<String> {
+    if tenancy.config().storage.central_bucket.as_deref() == Some(bucket) {
+        return Some("it is the central bucket".into());
+    }
+    laravel::config()
+        .section::<Filesystems>()
+        .disks
+        .iter()
+        .find_map(|(name, disk)| match disk {
+            DiskConfig::S3(s3) if s3.bucket == bucket => {
+                Some(format!("it is the bucket of the `{name}` disk"))
+            }
+            _ => None,
+        })
 }
 
 fn s3_template(name: &str) -> Result<String> {

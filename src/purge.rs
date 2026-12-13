@@ -230,8 +230,8 @@ async fn guard_storage(
             }
         }
         StorageTarget::OwnBucket(bucket) => {
-            if settings.central_bucket.as_deref() == Some(bucket.as_str()) {
-                refusals.push(format!("{bucket} is the central bucket"));
+            if let Some(reason) = crate::storage::reserved_bucket(tenancy, bucket) {
+                refusals.push(format!("{bucket}: {reason}"));
             }
             for other in tenancy.store().all(None).await? {
                 if other.id == tenant.id {
@@ -263,13 +263,6 @@ fn is_own_directory(root: &Path, base: &Path) -> bool {
 /// longer exists. Otherwise fails at the first failing step; the steps already done stay done, and
 /// purging again continues from there.
 pub async fn purge(tenancy: &Tenancy, plan: &PurgePlan, confirmation: &str) -> Result<PurgeReport> {
-    if !plan.allowed() {
-        return Err(TenancyError::Refused(format!(
-            "the purge is refused: {}",
-            plan.refusals.join("; ")
-        ))
-        .into());
-    }
     if confirmation.trim() != plan.confirmation() {
         return Err(TenancyError::Refused(format!(
             "type the tenant id `{}` to confirm the purge",
@@ -279,6 +272,38 @@ pub async fn purge(tenancy: &Tenancy, plan: &PurgePlan, confirmation: &str) -> R
     }
     let store = tenancy.store();
     let tenant = store.find_or_fail(&plan.tenant.id).await?;
+    // Never act on the caller's plan: build it again and act on that, refusing when it no longer
+    // matches what the operator confirmed.
+    let fresh = preview(tenancy, &tenant).await?;
+    if !fresh.allowed() {
+        return Err(TenancyError::Refused(format!(
+            "the purge is refused: {}",
+            fresh.refusals.join("; ")
+        ))
+        .into());
+    }
+    if !plan.allowed() {
+        return Err(TenancyError::Refused(format!(
+            "the purge is refused: {}",
+            plan.refusals.join("; ")
+        ))
+        .into());
+    }
+    let hosts = |plan: &PurgePlan| {
+        plan.domains
+            .iter()
+            .map(|domain| domain.domain.clone())
+            .collect::<Vec<_>>()
+    };
+    if fresh.database != plan.database
+        || fresh.storage != plan.storage
+        || hosts(&fresh) != hosts(plan)
+    {
+        return Err(TenancyError::Refused(
+            "the tenant changed since the preview; preview it again before purging".into(),
+        )
+        .into());
+    }
     let mut report = PurgeReport::default();
 
     events::dispatch(events::TenantDeleting {
@@ -287,7 +312,7 @@ pub async fn purge(tenancy: &Tenancy, plan: &PurgePlan, confirmation: &str) -> R
     .await?;
     report.steps.push("TenantDeleting dispatched".into());
 
-    for domain in store.domains(&tenant.id).await? {
+    for domain in &fresh.domains {
         store.remove_domain(&domain.domain).await?;
         report
             .steps
@@ -297,21 +322,16 @@ pub async fn purge(tenancy: &Tenancy, plan: &PurgePlan, confirmation: &str) -> R
     crate::cache::bump_version(Some(&tenant.id)).await?;
     report.steps.push("invalidated the tenant's cache".into());
 
-    if let Some(planned) = &plan.storage {
-        let disk = TenantDisk::for_tenant(tenancy, &tenant)?;
-        if disk.target() != planned {
-            return Err(TenancyError::Refused(
-                "the tenant's storage changed since the preview".into(),
-            )
-            .into());
-        }
-        let deleted = disk.delete_everything().await?;
+    if fresh.storage.is_some() {
+        let deleted = TenantDisk::for_tenant(tenancy, &tenant)?
+            .delete_everything()
+            .await?;
         report.steps.push(format!("deleted {deleted} files"));
     }
 
     let admin = tenancy.admin();
     admin.close_pools(&tenant);
-    match &plan.database {
+    match &fresh.database {
         Some(Created::Database(name)) => {
             admin.drop_database(name).await?;
             report.steps.push(format!("dropped database {name}"));

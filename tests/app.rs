@@ -207,3 +207,51 @@ async fn spawn_carries_the_tenant_and_tokio_spawn_does_not() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_cannot_claim_a_shared_or_central_bucket() {
+    use laravel::config::filesystems::{DiskConfig, Filesystems, S3Disk};
+
+    let app = configure()
+        .with_envs([
+            ("TENANCY_S3_DISK", "tenants_s3"),
+            ("TENANCY_CENTRAL_BUCKET", "central-bucket"),
+        ])
+        .with_config(|config, _| {
+            let disks = &mut config.section_mut::<Filesystems>().disks;
+            disks.insert(
+                "tenants_s3".into(),
+                DiskConfig::S3(S3Disk::new("tenant-files", "us-east-1")),
+            );
+            disks.insert(
+                "uploads".into(),
+                DiskConfig::S3(S3Disk::new("app-uploads", "us-east-1")),
+            );
+        })
+        .create();
+    app.scope(async || {
+        let tenancy = Tenancy::current_instance().await.unwrap();
+        let target = |tenant: Tenant| tenancy::storage::target(&tenancy, &tenant);
+        let with_bucket = |bucket: &str| {
+            Tenant::new(3).with("tenancy_storage", serde_json::json!({ "bucket": bucket }))
+        };
+
+        assert_eq!(
+            target(Tenant::new(3)).unwrap(),
+            StorageTarget::SharedBucket {
+                bucket: "tenant-files".into(),
+                prefix: "tenants/3".into()
+            }
+        );
+        assert_eq!(
+            target(with_bucket("acme-own")).unwrap(),
+            StorageTarget::OwnBucket("acme-own".into())
+        );
+        // The shared tenant bucket, another disk's bucket and the central bucket are refused, so a
+        // tenant can never read or purge them unprefixed.
+        assert!(target(with_bucket("tenant-files")).is_err());
+        assert!(target(with_bucket("app-uploads")).is_err());
+        assert!(target(with_bucket("central-bucket")).is_err());
+    })
+    .await;
+}
