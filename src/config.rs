@@ -120,6 +120,12 @@ pub struct StorageSettings {
     pub local_root: String,
     /// The bucket the central application uses, if any. Purge refuses to delete it.
     pub central_bucket: Option<String>,
+    /// A configured S3 disk (`TENANCY_S3_DISK`) used as the template for tenant disks. Tenants
+    /// share its bucket under `tenants/<id>/`, unless their data names a bucket of their own
+    /// (`data.tenancy_storage.bucket`). `None` gives every tenant a local directory instead.
+    pub s3_disk: Option<String>,
+    /// The prefix tenants get inside a shared bucket (default `tenants`).
+    pub shared_prefix: String,
 }
 
 impl Default for StorageSettings {
@@ -127,6 +133,8 @@ impl Default for StorageSettings {
         Self {
             local_root: "storage/tenants".into(),
             central_bucket: None,
+            s3_disk: None,
+            shared_prefix: "tenants".into(),
         }
     }
 }
@@ -236,6 +244,7 @@ impl TenancyConfig {
             config.storage.local_root = root;
         }
         config.storage.central_bucket = env.get("TENANCY_CENTRAL_BUCKET");
+        config.storage.s3_disk = env.get("TENANCY_S3_DISK");
         if let Some(concurrency) = env.get("TENANCY_CONCURRENCY") {
             config.concurrency = concurrency;
         }
