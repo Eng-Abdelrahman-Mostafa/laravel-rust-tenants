@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(owner_pid("lrt_t1_123xabc123"), Some(123));
         assert_eq!(owner_pid("lrt_t_1_99x0a0a0a"), Some(99));
         assert_eq!(owner_pid("tenant_1"), None);
-        assert_eq!(owner_pid("tafra_tenant_1_123xabc123"), None);
+        assert_eq!(owner_pid("acme_tenant_1_123xabc123"), None);
         assert_eq!(owner_pid("lrt_t1_123xABC123"), None);
         assert_eq!(owner_pid("lrt_t1_123xabc12"), None);
         assert_eq!(owner_pid("lrt_t1_x123abc"), None);
