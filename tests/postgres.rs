@@ -553,3 +553,168 @@ async fn commands_select_isolate_failures_and_summarize() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn impersonation_tokens_are_single_use_and_tenant_bound() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("imp", common::default_tenancy).create();
+    common::with_central(&app, "imp", async |tenancy: Tenancy| {
+        use tenancy::impersonation::{self, Grant};
+
+        let provisioner = Provisioner::new(tenancy.clone());
+        let acme = provisioner.provision(Tenant::new(0)).await.unwrap();
+        let globex = provisioner.provision(Tenant::new(0)).await.unwrap();
+
+        assert!(
+            impersonation::issue(
+                &tenancy,
+                &acme.id,
+                "42",
+                Grant::default().redirect_to("https://evil.test")
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            impersonation::issue(&tenancy, &TenantId::Int(999), "42", Grant::default())
+                .await
+                .is_err()
+        );
+
+        let token = impersonation::issue(
+            &tenancy,
+            &acme.id,
+            "42",
+            Grant::default()
+                .impersonator("ops@central")
+                .redirect_to("/home"),
+        )
+        .await
+        .unwrap();
+        // Not in central context, not on another tenant, and that doesn't use it up.
+        assert!(impersonation::redeem(&tenancy, &token).await.is_err());
+        assert!(
+            tenancy
+                .run(globex.clone(), impersonation::redeem(&tenancy, &token))
+                .await
+                .unwrap()
+                .is_err()
+        );
+
+        let redeemed = tenancy
+            .run(acme.clone(), impersonation::redeem(&tenancy, &token))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(redeemed.user_id, "42");
+        assert_eq!(redeemed.tenant_id, acme.id);
+        assert_eq!(redeemed.impersonator.as_deref(), Some("ops@central"));
+        assert_eq!(redeemed.redirect_to.as_deref(), Some("/home"));
+        // Only once.
+        assert!(
+            tenancy
+                .run(acme.clone(), impersonation::redeem(&tenancy, &token))
+                .await
+                .unwrap()
+                .is_err()
+        );
+
+        // Expired tokens are refused.
+        let stale = impersonation::issue(
+            &tenancy,
+            &acme.id,
+            "42",
+            Grant::default().ttl(std::time::Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tenancy
+                .run(acme.clone(), impersonation::redeem(&tenancy, &stale))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(impersonation::prune(&tenancy).await.unwrap(), 2);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resources_sync_between_central_and_tenants() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("sync", common::default_tenancy).create();
+    common::with_central(&app, "sync", async |tenancy: Tenancy| {
+        use serde_json::json;
+        use tenancy::sync::{self, SyncedTable};
+
+        let central = tenancy.central_db().unwrap();
+        central
+            .query("CREATE TABLE central_users (global_id text PRIMARY KEY, name text NOT NULL, email text)")
+            .unprepared()
+            .await
+            .unwrap();
+        central
+            .query("INSERT INTO central_users VALUES ('u1', 'Taylor', 'taylor@example.com')")
+            .unprepared()
+            .await
+            .unwrap();
+        let provisioner = Provisioner::new(tenancy.clone());
+        let acme = provisioner.provision(Tenant::new(0)).await.unwrap();
+        let globex = provisioner.provision(Tenant::new(0)).await.unwrap();
+        let users = SyncedTable::new("central_users", "synced_users", "global_id").columns(["name", "email"]);
+
+        let tenant_row = |tenant: Tenant| {
+            let tenancy = tenancy.clone();
+            async move {
+                tenancy
+                    .run(tenant, async {
+                        tenancy::db::connection()
+                            .unwrap()
+                            .query("SELECT name FROM synced_users WHERE global_id = 'u1'")
+                            .select_one()
+                            .await
+                            .unwrap()
+                            .map(|row| row.try_get::<String>("name").unwrap())
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let summary = sync::push(&tenancy, &users, &json!("u1"), &[acme.id.clone(), globex.id.clone()]).await.unwrap();
+        assert_eq!(summary.exit_code(), 0, "{summary:?}");
+        assert_eq!(tenant_row(acme.clone()).await.as_deref(), Some("Taylor"));
+        assert_eq!(tenant_row(globex.clone()).await.as_deref(), Some("Taylor"));
+
+        // A change inside one tenant goes to central, then to the others.
+        tenancy
+            .run(acme.clone(), async {
+                tenancy::db::connection()
+                    .unwrap()
+                    .query("UPDATE synced_users SET name = 'Taylor Otwell' WHERE global_id = 'u1'")
+                    .update()
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+        sync::pull(&tenancy, &users, &acme, &json!("u1")).await.unwrap();
+        sync::push(&tenancy, &users, &json!("u1"), &[globex.id.clone()]).await.unwrap();
+        assert_eq!(tenant_row(globex.clone()).await.as_deref(), Some("Taylor Otwell"));
+
+        // Deleting centrally deletes from the tenants.
+        central.query("DELETE FROM central_users").unprepared().await.unwrap();
+        sync::push(&tenancy, &users, &json!("u1"), &[acme.id.clone(), globex.id.clone()]).await.unwrap();
+        assert_eq!(tenant_row(acme.clone()).await, None);
+
+        // Invalid identifiers are rejected before anything runs.
+        let bad = SyncedTable::new("central_users; --", "synced_users", "global_id").columns(["name"]);
+        assert!(sync::push(&tenancy, &bad, &json!("u1"), &[]).await.is_err());
+    })
+    .await;
+}

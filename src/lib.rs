@@ -23,6 +23,7 @@ pub mod db;
 pub mod error;
 pub mod events;
 pub mod id;
+pub mod impersonation;
 pub mod middleware;
 pub mod migrate;
 pub mod migrations;
@@ -41,6 +42,7 @@ pub mod signing;
 pub mod sql;
 pub mod storage;
 pub mod store;
+pub mod sync;
 mod tenancy;
 pub mod testing;
 

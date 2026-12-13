@@ -227,19 +227,32 @@ async fn broadcast_channels_and_keys_fail_closed() {
     // Central context: no tenant channel, and no channel is owned.
     assert!(tenancy::broadcast::channel("orders").is_err());
     assert!(!tenancy::broadcast::owns("7"));
-    assert_eq!(tenancy::rate_limit::key("login:1.2.3.4"), "central:login:1.2.3.4");
+    assert_eq!(
+        tenancy::rate_limit::key("login:1.2.3.4"),
+        "central:login:1.2.3.4"
+    );
 
     tenancy
         .run(Tenant::new(7), async {
-            assert_eq!(tenancy::broadcast::channel("orders").unwrap(), "tenant.7.orders");
+            assert_eq!(
+                tenancy::broadcast::channel("orders").unwrap(),
+                "tenant.7.orders"
+            );
             assert!(tenancy::broadcast::owns("7"));
             assert!(!tenancy::broadcast::owns("8"));
             assert!(!tenancy::broadcast::owns(""));
             assert!(!tenancy::broadcast::owns("7.orders"));
-            assert!(tenancy::broadcast::owns_channel("private-tenant.7.orders.1"));
-            assert!(!tenancy::broadcast::owns_channel("private-tenant.8.orders.1"));
+            assert!(tenancy::broadcast::owns_channel(
+                "private-tenant.7.orders.1"
+            ));
+            assert!(!tenancy::broadcast::owns_channel(
+                "private-tenant.8.orders.1"
+            ));
             assert!(!tenancy::broadcast::owns_channel("private-orders.1"));
-            assert_eq!(tenancy::rate_limit::key("login:1.2.3.4"), "tenant:7:login:1.2.3.4");
+            assert_eq!(
+                tenancy::rate_limit::key("login:1.2.3.4"),
+                "tenant:7:login:1.2.3.4"
+            );
         })
         .await
         .unwrap();

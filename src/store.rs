@@ -74,7 +74,7 @@ fn json_value(driver: Driver, value: &Json) -> Value<'static> {
 }
 
 /// Decode a column of unknown type into JSON: text, integer, float, boolean or JSON.
-fn decode_any(row: &Row, column: &str) -> Json {
+pub(crate) fn decode_any(row: &Row, column: &str) -> Json {
     if let Ok(value) = row.try_get::<Option<String>>(column) {
         return value.map_or(Json::Null, Json::String);
     }
@@ -109,7 +109,7 @@ fn decode_json_object(row: &Row, column: &str) -> Map<String, Json> {
     }
 }
 
-fn decode_id(row: &Row, column: &str, kind: IdKind) -> Result<TenantId> {
+pub(crate) fn decode_id(row: &Row, column: &str, kind: IdKind) -> Result<TenantId> {
     Ok(match kind {
         IdKind::BigInt => TenantId::Int(row.try_get::<i64>(column)?),
         IdKind::String | IdKind::Uuid => match row.try_get::<String>(column) {
