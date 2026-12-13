@@ -91,12 +91,16 @@ fn process_alive(pid: u32) -> bool {
         return true;
     }
     if cfg!(unix) {
+        // `kill -0` fails for a live process of another user too ("Operation not permitted"):
+        // that process is alive, and its databases must be kept.
         std::process::Command::new("kill")
             .args(["-0", &pid.to_string()])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    || String::from_utf8_lossy(&output.stderr).contains("not permitted")
+            })
     } else {
         // Without a portable liveness check, keep the database.
         true
@@ -145,12 +149,19 @@ pub async fn fresh_central(
             .split('?')
             .next()
             .and_then(|base| base.rsplit('/').next())
+            .map(|name| name.strip_suffix(".sqlite").unwrap_or(name))
             .unwrap_or_default()
             .to_owned(),
         #[cfg(feature = "postgres")]
         laravel::config::database::Source::Postgres(options) => {
             options.database.clone().unwrap_or_default()
         }
+        #[cfg(feature = "sqlite")]
+        laravel::config::database::Source::Sqlite(options) => options
+            .filename
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         #[allow(unreachable_patterns)]
         _ => String::new(),
     };
