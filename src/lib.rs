@@ -1,0 +1,40 @@
+//! Multi-tenancy for [Laravel Rust](https://github.com/laravel/rust-framework).
+//!
+//! See the README for a guided tour. The short version:
+//!
+//! - [`TenancyServiceProvider`] registers the configuration, the [`Tenancy`] service, the central
+//!   migrations and the `tenants:*` commands.
+//! - [`middleware::InitializeTenancy`] identifies the tenant of a request and runs the request
+//!   inside [`Tenancy::run`].
+//! - [`run`] and [`central`] switch context for a future and always restore the previous one.
+//! - [`Bootstrapper`]s isolate the database, cache, storage, configuration and logs.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod bootstrap;
+pub mod commands;
+pub mod config;
+mod context;
+pub mod error;
+pub mod events;
+pub mod id;
+pub mod middleware;
+pub mod migrations;
+pub mod model;
+pub mod provider;
+pub mod registry;
+pub mod resolver;
+pub mod signing;
+pub mod sql;
+pub mod store;
+mod tenancy;
+
+pub use bootstrap::{Bootstrapper, Scope};
+pub use config::TenancyConfig;
+pub use context::{central, current, current_id, is_tenant, require, run, scoped, spawn};
+pub use error::{Result, TenancyError};
+pub use id::{IdKind, TenantId};
+pub use model::{Domain, DomainKind, Maintenance, Tenant};
+pub use provider::TenancyServiceProvider;
+pub use tenancy::{Tenancy, TenancyBuilder};
