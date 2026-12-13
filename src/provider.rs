@@ -84,6 +84,7 @@ impl ServiceProvider for TenancyServiceProvider {
         if config.get::<laravel::config::cache::Cache>().is_some() {
             crate::cache::define_store(config.section_mut::<laravel::config::cache::Cache>());
         }
+        pin_central_stores(config);
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -114,5 +115,70 @@ impl ServiceProvider for TenancyServiceProvider {
             tenancy.enter_process(tenant).await?;
         }
         Ok(())
+    }
+}
+
+/// Point every framework store that keeps its data in a database, and names no connection, at the
+/// central connection.
+///
+/// Inside a tenant scope the default connection is the tenant's, and these stores resolve "the
+/// default connection" each time they run. Without this, a job dispatched inside a tenant would be
+/// written to the tenant's `jobs` table, which no worker reads, and a database cache lock or
+/// session would land in whichever database happened to be the default at that moment. A store
+/// that names its own connection is left alone.
+fn pin_central_stores(config: &mut Config) {
+    let central = config
+        .get::<TenancyConfig>()
+        .and_then(|tenancy| tenancy.central_connection.clone())
+        .or_else(|| {
+            config
+                .get::<laravel::config::database::Database>()
+                .map(|database| database.default.clone())
+        });
+    let Some(central) = central else {
+        return;
+    };
+    let pin = |slot: &mut Option<String>| {
+        if slot.is_none() {
+            *slot = Some(central.clone());
+        }
+    };
+    if config.get::<laravel::config::queue::Queue>().is_some() {
+        use laravel::config::queue::{ConnectionConfig, FailedJobs};
+        let queue = config.section_mut::<laravel::config::queue::Queue>();
+        for connection in queue.connections.values_mut() {
+            if let ConnectionConfig::Database(database) = connection {
+                pin(&mut database.connection);
+            }
+        }
+        if let FailedJobs::Database(failed) = &mut queue.failed {
+            pin(&mut failed.connection);
+        }
+        pin(&mut queue.batches.connection);
+    }
+    if config.get::<laravel::config::cache::Cache>().is_some() {
+        use laravel::config::cache::StoreConfig;
+        let cache = config.section_mut::<laravel::config::cache::Cache>();
+        for store in cache.stores.values_mut() {
+            if let StoreConfig::Database(database) = store {
+                pin(&mut database.connection);
+                pin(&mut database.lock_connection);
+            }
+        }
+    }
+    if config.get::<laravel::config::session::Session>().is_some() {
+        let session = config.section_mut::<laravel::config::session::Session>();
+        if session.driver == laravel::config::session::Driver::Database {
+            pin(&mut session.connection);
+        }
+    }
+    if config
+        .get::<laravel::config::features::Features>()
+        .is_some()
+    {
+        let features = config.section_mut::<laravel::config::features::Features>();
+        if features.store == laravel::config::features::Store::Database {
+            pin(&mut features.connection);
+        }
     }
 }
