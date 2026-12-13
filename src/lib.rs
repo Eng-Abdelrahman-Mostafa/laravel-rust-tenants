@@ -14,6 +14,7 @@
 
 pub mod admin;
 pub mod bootstrap;
+pub mod cache;
 pub mod commands;
 pub mod config;
 mod context;
@@ -30,6 +31,8 @@ pub mod registry;
 pub mod resolver;
 pub mod signing;
 pub mod sql;
+pub mod runner;
+pub mod storage;
 pub mod store;
 pub mod testing;
 mod tenancy;
