@@ -17,38 +17,131 @@ laravel::db::migrations!(pub fn tenant_migrations = "tests/fixtures/tenant_migra
 
 /// The server URL without a database, from `TENANCY_TEST_POSTGRES_URL` or the local socket user.
 pub fn server_url() -> String {
-    std::env::var("TENANCY_TEST_POSTGRES_URL").unwrap_or_else(|_| {
+    env("TENANCY_TEST_POSTGRES_URL").unwrap_or_else(|| {
         let user = std::env::var("USER").unwrap_or_else(|_| "postgres".into());
         format!("postgres://{user}@127.0.0.1:5432")
     })
 }
 
+/// An environment variable, `None` when unset or empty.
+pub fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Whether `TENANCY_TEST_STRICT` is set: every backend and service must then be there, and a test
+/// that would skip fails instead, so a green run can't hide suites that never ran.
+pub fn strict() -> bool {
+    env("TENANCY_TEST_STRICT").is_some_and(|value| value != "0")
+}
+
+/// Skip (print `reason`), or fail in strict mode.
+pub fn skip(reason: &str) -> bool {
+    assert!(!strict(), "TENANCY_TEST_STRICT is set, but {reason}");
+    eprintln!("{reason}; skipping");
+    false
+}
+
+/// The server URL with `user:password` as its credentials, pointed at `database`.
+pub fn server_url_as(user: &str, password: &str, database: &str) -> String {
+    let mut url = url::Url::parse(&server_url()).expect("a valid server URL");
+    url.set_username(user).unwrap();
+    url.set_password(Some(password)).unwrap();
+    url.set_path(&format!("/{database}"));
+    url.to_string()
+}
+
 /// Whether a PostgreSQL server accepts connections.
 pub fn postgres_available() -> bool {
-    if std::env::var("TENANCY_TEST_SKIP_POSTGRES").is_ok() {
+    if env("TENANCY_TEST_SKIP_POSTGRES").is_some() {
         return false;
     }
     let ready = Command::new("pg_isready")
         .args(["-h", "127.0.0.1", "-p", "5432"])
         .output()
         .is_ok_and(|output| output.status.success());
-    if !ready {
-        eprintln!("PostgreSQL isn't reachable; skipping");
-    }
-    ready
+    ready || skip("PostgreSQL isn't reachable")
 }
 
-/// An application whose central database is a fresh `lrt_<label>_<run>` database.
+/// A database server the integration tests can run against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// The local PostgreSQL (or `TENANCY_TEST_POSTGRES_URL`).
+    Postgres,
+    /// `TENANCY_TEST_MYSQL_URL` (see `scripts/test-services.sh`).
+    MySql,
+    /// Files in a per-run temp directory.
+    Sqlite,
+}
+
+impl Backend {
+    /// Whether the backend can be used; prints why not.
+    pub fn available(self) -> bool {
+        match self {
+            Self::Postgres => postgres_available(),
+            Self::MySql => {
+                env("TENANCY_TEST_MYSQL_URL").is_some()
+                    || skip("TENANCY_TEST_MYSQL_URL isn't set (run scripts/test-services.sh up)")
+            }
+            Self::Sqlite => true,
+        }
+    }
+
+    /// The connection name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::MySql => "mysql",
+            Self::Sqlite => "sqlite",
+        }
+    }
+
+    /// The URL of the central database `central`.
+    pub fn url(self, central: &str) -> String {
+        match self {
+            Self::Postgres => format!("{}/{central}", server_url()),
+            Self::MySql => format!(
+                "{}/{central}",
+                env("TENANCY_TEST_MYSQL_URL").unwrap_or_default()
+            ),
+            Self::Sqlite => format!(
+                "sqlite://{}/{central}.sqlite?mode=rwc",
+                sqlite_dir().display()
+            ),
+        }
+    }
+}
+
+/// This run's SQLite directory (created on demand, removed once empty).
+pub fn sqlite_dir() -> std::path::PathBuf {
+    let dir = sqlite_dir_path();
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn sqlite_dir_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("lrt_sqlite_{}", tenancy::testing::run_id()))
+}
+
+/// An application whose central database is a fresh `lrt_<label>_<run>` PostgreSQL database.
 pub fn configure(
     label: &str,
     tenancy: impl Fn(TenancyBuilder) -> TenancyBuilder + Send + Sync + 'static,
 ) -> ApplicationBuilder {
+    configure_on(Backend::Postgres, label, tenancy)
+}
+
+/// An application whose central database is a fresh `lrt_<label>_<run>` database on `backend`.
+pub fn configure_on(
+    backend: Backend,
+    label: &str,
+    tenancy: impl Fn(TenancyBuilder) -> TenancyBuilder + Send + Sync + 'static,
+) -> ApplicationBuilder {
     let central = tenancy::testing::database_name(label);
-    let url = format!("{}/{central}", server_url());
+    let url = backend.url(&central);
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
-            ("DB_CONNECTION", "postgres".to_owned()),
+            ("DB_CONNECTION", backend.name().to_owned()),
             ("DATABASE_URL", url),
             ("CACHE_STORE", "memory".to_owned()),
             ("QUEUE_CONNECTION", "sync".to_owned()),
@@ -104,6 +197,9 @@ where
             }
             laravel::db::manager().disconnect(&tenancy.central_connection());
             admin.drop_database(&central).await.unwrap();
+            // The SQLite run directory goes once its last database is gone (fails while others
+            // still use it, which is fine).
+            let _ = std::fs::remove_dir(sqlite_dir_path());
             outcome
         })
         .await;

@@ -102,16 +102,7 @@ async fn row_level_security_isolates_and_fails_closed() {
     }
     let role = format!("lrt_role_{}", tenancy::testing::run_id());
     let central = tenancy::testing::database_name("rls");
-    let role_url = format!(
-        "{}/{central}",
-        common::server_url()
-            .replace("://", &format!("://{role}:lrt-secret@"))
-            .replacen(
-                &format!("{}@", std::env::var("USER").unwrap_or_default()),
-                "",
-                1
-            )
-    );
+    let role_url = common::server_url_as(&role, "lrt-secret", &central);
     let app = common::configure("rls", |builder| {
         builder
             .bootstrapper(RowLevelSecurity::new().template("rls_app"))
@@ -244,13 +235,7 @@ async fn transaction_local_rls_sets_the_tenant_only_inside_the_transaction() {
     }
     let role = format!("lrt_roletx_{}", tenancy::testing::run_id());
     let central = tenancy::testing::database_name("rlstx");
-    let user = format!("{}@", std::env::var("USER").unwrap_or_default());
-    let role_url = format!(
-        "{}/{central}",
-        common::server_url()
-            .replace("://", &format!("://{role}:lrt-secret@"))
-            .replacen(&user, "", 1)
-    );
+    let role_url = common::server_url_as(&role, "lrt-secret", &central);
     let app = common::configure("rlstx", |builder| {
         builder
             .bootstrapper(RowLevelSecurity::new().mode(RlsMode::TransactionLocal))
