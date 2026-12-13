@@ -22,6 +22,7 @@ mod context;
 pub mod db;
 pub mod error;
 pub mod events;
+pub mod hybrid;
 pub mod id;
 pub mod impersonation;
 pub mod middleware;

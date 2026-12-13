@@ -124,7 +124,10 @@ impl ProvisionStep for Migrate {
 
     async fn run(&self, tenancy: &Tenancy, context: &mut ProvisionContext) -> Result<()> {
         // With a shared database the tenant migrations already ran once for everyone.
-        if tenancy.schema().migrations.is_none() || tenancy.shares_tenant_database() {
+        if tenancy.schema().migrations.is_none()
+            || tenancy.shares_tenant_database()
+            || tenancy.is_shared_tenant(&context.tenant)
+        {
             return Ok(());
         }
         context.migrated = tenancy.migrate(context.tenant.clone()).await?.migrations;

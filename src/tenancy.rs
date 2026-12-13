@@ -78,11 +78,26 @@ impl TenancyBuilder {
             Isolation::Database => self.bootstrapper(DatabasePerTenant::new()),
             Isolation::Schema => self.bootstrapper(SchemaPerTenant::new()),
             Isolation::RowLevelSecurity => self.bootstrapper(RowLevelSecurity::new()),
+            Isolation::Hybrid => self.bootstrapper(crate::bootstrap::Hybrid::new()),
             Isolation::None => self,
         };
         builder
             .bootstrapper(ConfigOverrides::new())
             .bootstrapper(LogContext)
+    }
+
+    /// Declare a table holding tenant rows in the `tenant_id` column, for hybrid isolation
+    /// (parents first). See [`TenantSchema::tenant_table`](crate::migrate::TenantSchema::tenant_table).
+    #[must_use]
+    pub fn tenant_table(self, table: &str) -> Self {
+        self.tenant_table_with_column(table, "tenant_id")
+    }
+
+    /// Declare a table holding tenant rows in `column`, for hybrid isolation.
+    #[must_use]
+    pub fn tenant_table_with_column(mut self, table: &str, column: &str) -> Self {
+        self.schema = self.schema.tenant_table(table, column);
+        self
     }
 
     /// Set the tenant migrations.

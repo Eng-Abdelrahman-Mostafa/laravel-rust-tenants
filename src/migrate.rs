@@ -46,6 +46,7 @@ pub struct TenantSchema {
     pub(crate) seeders: Vec<(String, Seeder)>,
     pub(crate) downs: HashMap<String, Down>,
     pub(crate) hooks: Vec<(String, Hook)>,
+    pub(crate) tenant_tables: Vec<(String, String)>,
 }
 
 /// A provisioning hook registered on the builder; runs inside the new tenant's scope.
@@ -68,11 +69,28 @@ impl std::fmt::Debug for TenantSchema {
                 "hooks",
                 &self.hooks.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             )
+            .field("tenant_tables", &self.tenant_tables)
             .finish()
     }
 }
 
 impl TenantSchema {
+    /// Declare a table that holds tenant rows, with the column naming the tenant, for hybrid
+    /// isolation: promotion copies these tables and purging a shared tenant deletes from them.
+    /// Declare parents before children (the order foreign keys need for inserts).
+    #[must_use]
+    pub fn tenant_table(mut self, table: &str, column: &str) -> Self {
+        self.tenant_tables
+            .push((table.to_owned(), column.to_owned()));
+        self
+    }
+
+    /// The declared tenant tables and their tenant columns, parents first.
+    #[must_use]
+    pub fn tenant_tables(&self) -> &[(String, String)] {
+        &self.tenant_tables
+    }
+
     /// Set the tenant migrations.
     #[must_use]
     pub fn migrations(mut self, migrations: Migrations) -> Self {
@@ -132,7 +150,9 @@ impl Tenancy {
         })
     }
 
-    /// Whether tenant migrations run once on a shared database rather than per tenant.
+    /// Whether **every** tenant shares one database, so tenant migrations run only once on it.
+    /// `false` under hybrid isolation, where the shared database and each dedicated tenant are
+    /// migrated (see [`Tenancy::is_hybrid`]).
     #[must_use]
     pub fn shares_tenant_database(&self) -> bool {
         matches!(

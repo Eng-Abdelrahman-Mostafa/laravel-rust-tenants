@@ -43,6 +43,8 @@ pub struct PurgePlan {
     pub database: Option<Created>,
     /// Whether the database or schema exists.
     pub database_exists: bool,
+    /// Under hybrid isolation, the tenant's rows per declared table in the shared database.
+    pub shared_rows: Option<std::collections::BTreeMap<String, i64>>,
     /// Where its files live, if storage is configured.
     pub storage: Option<StorageTarget>,
     /// How many files it holds (`None` when they couldn't be listed).
@@ -90,8 +92,16 @@ impl PurgePlan {
             Some(Created::Schema(name)) => {
                 format!("Schema: {name}{}", missing(self.database_exists))
             }
+            None if self.shared_rows.is_some() => "Database: shared".to_owned(),
             None => "Database: shared (rows in shared tables are not deleted)".to_owned(),
         });
+        if let Some(rows) = &self.shared_rows {
+            let listed: Vec<String> = rows
+                .iter()
+                .map(|(table, n)| format!("{table} {n}"))
+                .collect();
+            lines.push(format!("Shared rows to delete: {}", listed.join(", ")));
+        }
         lines.push(match &self.storage {
             Some(StorageTarget::LocalRoot(root)) => {
                 format!("Files: {} ({})", root.display(), count(self.files))
@@ -152,6 +162,7 @@ pub async fn preview(tenancy: &Tenancy, tenant: &Tenant) -> Result<PurgePlan> {
         domains: store.domains(&tenant.id).await?,
         database: None,
         database_exists: false,
+        shared_rows: None,
         storage: None,
         files: None,
         warnings: Vec::new(),
@@ -178,6 +189,7 @@ pub async fn preview(tenancy: &Tenancy, tenant: &Tenant) -> Result<PurgePlan> {
             plan.database_exists = admin.schema_exists(&name).await?;
             plan.database = Some(Created::Schema(name));
         }
+        Isolation::Hybrid => preview_hybrid(tenancy, tenant, &mut plan).await?,
         Isolation::RowLevelSecurity | Isolation::None => plan.warnings.push(
             "the tenant shares the database: delete its rows from shared tables in a TenantDeleting listener".into(),
         ),
@@ -202,6 +214,38 @@ pub async fn preview(tenancy: &Tenancy, tenant: &Tenant) -> Result<PurgePlan> {
         }
     }
     Ok(plan)
+}
+
+/// A hybrid tenant: its own database if it has one (dedicated, or left by an unfinished
+/// promotion), and its rows in the shared database.
+async fn preview_hybrid(tenancy: &Tenancy, tenant: &Tenant, plan: &mut PurgePlan) -> Result<()> {
+    let config = tenancy.config();
+    let shared = tenancy.is_shared_tenant(tenant);
+    let name = database::database_name(tenancy, tenant)?;
+    let exists = tenancy.admin().database_exists(&name).await?;
+    if !shared || exists {
+        if config.database.database_prefix.is_empty() && config.database.database_suffix.is_empty()
+        {
+            plan.refusals.push(format!(
+                "tenant databases have neither a prefix nor a suffix, so `{name}` could be any database"
+            ));
+        }
+        plan.database_exists = exists;
+        plan.database = Some(Created::Database(name));
+    }
+    if tenancy.schema().tenant_tables().is_empty() && !shared {
+        plan.warnings.push(
+            "no tenant tables are declared, so leftover shared rows (from a promotion) aren't checked".into(),
+        );
+        return Ok(());
+    }
+    let side = crate::hybrid::shared_side(tenancy, tenant)?;
+    plan.refusals
+        .extend(crate::hybrid::shared_refusals(tenancy, &side.connection).await?);
+    if !tenancy.schema().tenant_tables().is_empty() {
+        plan.shared_rows = Some(crate::hybrid::shared_row_counts(tenancy, tenant).await?);
+    }
+    Ok(())
 }
 
 async fn guard_storage(
@@ -327,6 +371,14 @@ pub async fn purge(tenancy: &Tenancy, plan: &PurgePlan, confirmation: &str) -> R
             .delete_everything()
             .await?;
         report.steps.push(format!("deleted {deleted} files"));
+    }
+
+    if fresh.shared_rows.is_some() {
+        let deleted = crate::hybrid::delete_shared_rows(tenancy, &tenant).await?;
+        report.steps.push(format!(
+            "deleted {} shared rows",
+            deleted.values().sum::<u64>()
+        ));
     }
 
     let admin = tenancy.admin();

@@ -233,7 +233,8 @@ pub async fn teardown(tenancy: &Tenancy, tenant: &Tenant) -> Result<()> {
     let admin = tenancy.admin();
     admin.close_pools(tenant);
     match tenancy.config().database.isolation {
-        Isolation::Database => {
+        // A hybrid tenant may have a database (dedicated, or a promotion that stopped half-way).
+        Isolation::Database | Isolation::Hybrid => {
             admin
                 .drop_database(&database::database_name(tenancy, tenant)?)
                 .await?

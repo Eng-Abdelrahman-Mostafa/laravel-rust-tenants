@@ -292,7 +292,12 @@ impl DatabaseAdmin {
                 self.create_schema(&name).await?;
                 Ok(Some(Created::Schema(name)))
             }
-            Isolation::RowLevelSecurity | Isolation::None => Ok(None),
+            Isolation::Hybrid if !self.tenancy.is_shared_tenant(tenant) => {
+                let name = database::database_name(&self.tenancy, tenant)?;
+                self.create_database(&name).await?;
+                Ok(Some(Created::Database(name)))
+            }
+            Isolation::RowLevelSecurity | Isolation::None | Isolation::Hybrid => Ok(None),
         }
     }
 

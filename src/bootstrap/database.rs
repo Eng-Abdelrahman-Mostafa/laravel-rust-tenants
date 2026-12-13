@@ -1,5 +1,5 @@
-//! Database isolation: a database per tenant, a schema per tenant, or one database with
-//! PostgreSQL row-level security.
+//! Database isolation: a database per tenant, a schema per tenant, one database with
+//! PostgreSQL row-level security, or a per-tenant mix of the first and last ([`Hybrid`]).
 //!
 //! All three register a tenant connection in the [`ConnectionRegistry`](crate::registry::ConnectionRegistry)
 //! (copied from a template connection) and make it the scope's default connection, so raw queries,
@@ -502,6 +502,93 @@ impl Bootstrapper for RowLevelSecurity {
             scope.insert(lease);
             scope.set_connection(name);
         }
+        Ok(())
+    }
+}
+
+/// The connection config of a hybrid tenant's own database: [`database_connection_config`] plus
+/// the row-level-security setting on every new connection. The same tenant migrations run in the
+/// shared and the dedicated databases, so dedicated tables carry the same forced policies and
+/// column defaults, and need the setting too.
+///
+/// # Errors
+///
+/// Fails when the template isn't PostgreSQL, or a name or the setting is invalid.
+pub fn dedicated_connection_config(
+    tenancy: &Tenancy,
+    tenant: &Tenant,
+    template: Option<&str>,
+) -> Result<ConnectionConfig, TenancyError> {
+    let config = database_connection_config(tenancy, tenant, template)?;
+    if dialect(&config)? != Dialect::Postgres {
+        return Err(TenancyError::Unsupported(
+            "hybrid isolation needs PostgreSQL".into(),
+        ));
+    }
+    let setting = quote_literal(validate_setting(&tenancy.config().database.rls_setting)?)?;
+    let id = quote_literal(&tenant.id.to_string())?;
+    Ok(config.initialize(trusted(format!(
+        "SELECT set_config({setting}, {id}, false)"
+    ))))
+}
+
+/// Hybrid isolation: each tenant is placed on its own (see
+/// [`Placement`](crate::config::Placement)).
+///
+/// - A **shared** tenant gets the [`RowLevelSecurity`] session pool on the shared database
+///   (`tenancy_rls_<id>`).
+/// - A **dedicated** tenant gets its own database (`tenancy_db_<id>`), whose connections also set
+///   the row-level-security setting.
+///
+/// Both put [`RlsTenant`] in the scope, so [`tenancy::db::transaction`](crate::db::transaction)
+/// works the same either way. PostgreSQL only.
+#[derive(Debug, Clone, Default)]
+pub struct Hybrid {
+    template: Option<String>,
+}
+
+impl Hybrid {
+    /// Use the configured template (or central) connection.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Copy settings from `connection` instead.
+    #[must_use]
+    pub fn template(mut self, connection: impl Into<String>) -> Self {
+        self.template = Some(connection.into());
+        self
+    }
+}
+
+#[async_trait]
+impl Bootstrapper for Hybrid {
+    fn name(&self) -> &'static str {
+        "hybrid"
+    }
+
+    async fn bootstrap(&self, tenant: &Tenant, scope: &mut Scope) -> Result<()> {
+        use crate::config::Placement;
+        let tenancy = scope.tenancy().clone();
+        let setting = validate_setting(&tenancy.config().database.rls_setting)?.to_owned();
+        scope.insert(RlsTenant {
+            setting,
+            tenant_id: tenant.id.to_string(),
+        });
+        let (name, config) = match tenancy.placement_of(tenant) {
+            Placement::Shared => (
+                rls_connection_name(tenant),
+                rls_connection_config(&tenancy, tenant, self.template.as_deref())?,
+            ),
+            Placement::Dedicated => (
+                database_connection_name(tenant),
+                dedicated_connection_config(&tenancy, tenant, self.template.as_deref())?,
+            ),
+        };
+        let lease = tenancy.registry().acquire(&name, || config)?;
+        scope.insert(lease);
+        scope.set_connection(name);
         Ok(())
     }
 }

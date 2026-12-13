@@ -26,6 +26,8 @@ pub mod keys {
     pub const TIMEZONE: &str = "timezone";
     /// Locale used by the `locale` override.
     pub const LOCALE: &str = "locale";
+    /// Where the tenant lives under hybrid isolation: `shared` or `dedicated`.
+    pub const PLACEMENT: &str = "tenancy_placement";
 }
 
 /// A tenant: an id, an optional type, the application's own extra columns, and a JSON `data`

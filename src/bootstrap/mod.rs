@@ -25,7 +25,7 @@ pub mod database;
 pub mod logging;
 pub mod overrides;
 
-pub use database::{DatabasePerTenant, RlsMode, RowLevelSecurity, SchemaPerTenant};
+pub use database::{DatabasePerTenant, Hybrid, RlsMode, RowLevelSecurity, SchemaPerTenant};
 pub use logging::LogContext;
 pub use overrides::{ConfigOverrides, Overrides};
 

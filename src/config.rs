@@ -43,6 +43,56 @@ pub enum Isolation {
     RowLevelSecurity,
     /// The package doesn't isolate the database (`none`); the application scopes its queries.
     None,
+    /// Each tenant is placed on its own: small tenants share one database isolated by row-level
+    /// security, large ones get a database of their own (`hybrid`). PostgreSQL only. See
+    /// [`Placement`] and [`tenancy::hybrid`](crate::hybrid).
+    Hybrid,
+}
+
+impl Isolation {
+    /// The `TENANCY_ISOLATION` spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Database => "database",
+            Self::Schema => "schema",
+            Self::RowLevelSecurity => "rls",
+            Self::None => "none",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+/// Where a tenant's rows live under [`Isolation::Hybrid`], stored in its
+/// `data.tenancy_placement`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Placement {
+    /// In the shared database, isolated by row-level security (`shared`). Default.
+    #[default]
+    Shared,
+    /// In a database of its own (`dedicated`).
+    Dedicated,
+}
+
+impl Placement {
+    /// The stored spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Dedicated => "dedicated",
+        }
+    }
+
+    /// Parse the stored spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "shared" => Some(Self::Shared),
+            "dedicated" => Some(Self::Dedicated),
+            _ => None,
+        }
+    }
 }
 
 /// Database isolation settings.
@@ -70,6 +120,9 @@ pub struct DatabaseSettings {
     pub on_registry_full: OnRegistryFull,
     /// The PostgreSQL setting row-level security policies read (default `app.tenant_id`).
     pub rls_setting: String,
+    /// Under [`Isolation::Hybrid`], where tenants with no `data.tenancy_placement` live
+    /// (`TENANCY_HYBRID_DEFAULT`: `shared` or `dedicated`; default `shared`).
+    pub default_placement: Placement,
 }
 
 impl Default for DatabaseSettings {
@@ -85,6 +138,7 @@ impl Default for DatabaseSettings {
             tenant_pool_size: 5,
             on_registry_full: OnRegistryFull::Overflow,
             rls_setting: "app.tenant_id".into(),
+            default_placement: Placement::Shared,
         }
     }
 }
@@ -219,8 +273,16 @@ impl TenancyConfig {
                 "schema" => Isolation::Schema,
                 "rls" | "row_level_security" => Isolation::RowLevelSecurity,
                 "none" => Isolation::None,
+                "hybrid" => Isolation::Hybrid,
                 _ => Isolation::Database,
             };
+        }
+        if let Some(placement) = env
+            .get::<String>("TENANCY_HYBRID_DEFAULT")
+            .as_deref()
+            .and_then(Placement::parse)
+        {
+            config.database.default_placement = placement;
         }
         config.database.template_connection = env.get("TENANCY_TEMPLATE_CONNECTION");
         if let Some(prefix) = env.get("TENANCY_DB_PREFIX") {

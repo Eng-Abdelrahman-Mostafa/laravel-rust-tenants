@@ -58,7 +58,7 @@ crates.io.
 | --- | --- | --- |
 | Models | `Tenant` (bigint, string or UUID id, a type, custom columns, a JSON `data` column with an atomic merge API) and `Domain` (several per tenant, typed: frontend, backend, admin, custom). The central migrations ship with the crate. | Bigint ids on PostgreSQL, MySQL and SQLite. String and UUID ids and custom columns: unit tests only |
 | Context | A task-local current tenant. `run` and `central` are re-entrant and restore the outer context when they return, error, panic or are cancelled. A tenant becomes current only after every bootstrapper succeeds, and the finished bootstrappers are rolled back when a later one fails. | Nesting and restore on PostgreSQL, MySQL and SQLite; errors, panics and cancellation in-process |
-| Isolation | Database per tenant (LRU pool registry with a cap), schema per tenant (`search_path`), or PostgreSQL row-level security (`set_config` per session or per transaction, plus a policy generator). | Database per tenant: PostgreSQL, MySQL, SQLite. Schema and RLS: PostgreSQL (they are PostgreSQL-only) |
+| Isolation | Database per tenant (LRU pool registry with a cap), schema per tenant (`search_path`), PostgreSQL row-level security (`set_config` per session or per transaction, plus a policy generator), or hybrid (each tenant shared or dedicated, with promotion from one to the other). | Database per tenant: PostgreSQL, MySQL, SQLite. Schema, RLS and hybrid: PostgreSQL (they are PostgreSQL-only), as a non-superuser role. Hybrid covers mixed placements, migrate, promote with a failure half-way and a resume, and purges in both placements |
 | Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. | Database per tenant on PostgreSQL, MySQL and SQLite. Config overrides in-process and on a PostgreSQL queue worker. Storage on local disk and S3 (PostgreSQL). Log context: not asserted |
 | Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. | Domain and header over real HTTP (PostgreSQL). Subdomain, path, query, signed state, lookup, chains and caching: unit tests |
 | Middleware | `InitializeTenancy` (JSON 404 by default, maintenance on every tenant route, universal routes), `PreventAccessFromCentralDomains`, `CentralOnly`. | Real Axum requests for central, tenant and unknown hosts (PostgreSQL) |
@@ -144,7 +144,8 @@ A complete runnable application lives in [`examples/minimal`](examples/minimal/m
 | `TENANCY_CENTRAL_DOMAINS` | `central_domains` | none | A comma-separated list of hosts that are never tenants. |
 | `TENANCY_CENTRAL_CONNECTION` | `central_connection` | the app's default | The connection that holds the tenant tables. |
 | `TENANCY_CUSTOM_COLUMNS` | `custom_columns` | none | Real columns on `tenants` that `Tenant::column` / `set_column` read and write. |
-| `TENANCY_ISOLATION` | `database.isolation` | `database` | `database`, `schema`, `rls` or `none`. Any other value means `database`. |
+| `TENANCY_ISOLATION` | `database.isolation` | `database` | `database`, `schema`, `rls`, `hybrid` or `none`. Any other value means `database`. |
+| `TENANCY_HYBRID_DEFAULT` | `database.default_placement` | `shared` | Under `hybrid`, where a tenant with no `data.tenancy_placement` lives: `shared` or `dedicated`. |
 | `TENANCY_TEMPLATE_CONNECTION` | `database.template_connection` | the central connection | The connection whose settings tenant connections copy. |
 | `TENANCY_DB_PREFIX` / `TENANCY_DB_SUFFIX` | `database.database_prefix` / `_suffix` | `tenant_` / none | Tenant database names. Purge refuses when both are empty. |
 | `TENANCY_SCHEMA_PREFIX` | `database.schema_prefix` | `tenant_` | Tenant schema names. |
@@ -201,6 +202,7 @@ tenancy.run(tenant, async {
 | `database` | `DatabasePerTenant` | Each tenant's own database. Pools live in an LRU registry capped at `max_open_pools`. Only idle pools are evicted. |
 | `schema` | `SchemaPerTenant` | One database, one schema per tenant. The search path is the tenant schema, plus an optional shared schema and never `public`. |
 | `rls` | `RowLevelSecurity` | One database and shared tables. `RlsMode::SessionPool` (the default) runs `set_config('app.tenant_id', id, false)` when a connection opens. `RlsMode::TransactionLocal` uses only `tenancy::db::transaction`, which runs the `SET LOCAL` equivalent. |
+| `hybrid` | `Hybrid` | Per tenant: **shared** tenants use `rls` on the shared database, **dedicated** tenants get their own database. PostgreSQL only. See [Hybrid isolation](#hybrid-isolation). |
 | `none` | — | Nothing database-level. Use it with your own bootstrappers. |
 
 For RLS, generate the policies in each tenant-table migration:
@@ -214,6 +216,52 @@ This enables and forces RLS, and creates a `USING` + `WITH CHECK` policy on `ten
 With no tenant set, the table returns nothing and refuses inserts. **Connect as a role without
 `SUPERUSER` or `BYPASSRLS`**, or the policies don't apply. The integration tests do exactly that
 with a throwaway role.
+
+### Hybrid isolation
+
+For SaaS apps where most tenants are small and a few are large: the small ones share one
+database, and each large one gets its own. Set `TENANCY_ISOLATION=hybrid`, write the tenant
+migrations for RLS (a tenant column plus `rls::enable`), and declare the tenant tables, parents
+first:
+
+```rust
+Tenancy::builder(config)
+    .default_bootstrappers()               // picks Hybrid
+    .tenant_migrations(tenant_migrations())
+    .tenant_table("projects")
+    .tenant_table("tasks")                 // tasks reference projects
+```
+
+- **Placement** is per tenant, in `data.tenancy_placement` (`shared` or `dedicated`), defaulting
+  to `TENANCY_HYBRID_DEFAULT`. Choose it when provisioning:
+  `Provisioner::new(tenancy).provision(Tenant::new(0).with_placement(Placement::Dedicated))`.
+- **One set of migrations** serves both. `tenants:migrate` migrates the shared database once, then
+  each dedicated tenant. Dedicated tables keep the same policies, and their connections set
+  `app.tenant_id` too, so code and queries are identical in both placements.
+- **The shared database** is the template connection's database. The shared migrations run on the
+  central connection, so point both at the same database.
+- **Moving up:** `tenants:promote --tenant=ID` moves a shared tenant into its own database:
+  1. It puts the tenant in maintenance and waits `--settle` seconds (default: the resolver cache
+     TTL) so other processes see it.
+  2. It creates and migrates the tenant's database.
+  3. It copies the tenant's rows table by table in one transaction, keeping their ids, and moves
+     each sequence past them.
+  4. It checks the counts, then switches the tenant to `dedicated`. This is the commit point.
+  5. It waits again, deletes the tenant's shared rows, and ends maintenance.
+
+  If it stops half-way, run it again: before the switch it starts over, and after the switch it
+  only finishes the clean-up. It refuses to delete shared rows that changed after the copy. Queue
+  workers and scheduled commands don't see maintenance, so pause them for the tenant while it
+  moves. The rows are copied in memory, so this suits tenants that are still small.
+- **Moving down isn't offered.** Ids generated in a dedicated database can collide with other
+  tenants' ids in the shared tables.
+- **Purging** a shared tenant deletes its rows from the declared tables, children first, in one
+  transaction. Purging a dedicated tenant drops its database.
+- **Guards:** deleting shared rows (purge, promote) always filters on the tenant column as well as
+  through RLS. It refuses when the role bypasses RLS, and when a table has a `tenancy_isolation`
+  policy but isn't declared, because its rows would be left behind.
+- **The database role** must have neither `SUPERUSER` nor `BYPASSRLS`, and needs `CREATEDB` to
+  create dedicated databases.
 
 Other bootstrappers:
 
@@ -322,12 +370,13 @@ tenancy::purge::purge(&tenancy, &plan, typed_by_operator).await?;
 | Command | Does |
 | --- | --- |
 | `tenants:list [--type=T]` | Lists tenants, their domains and their maintenance state. |
-| `tenants:migrate` | Migrates each selected tenant. With shared isolation, it migrates the shared tables once. |
+| `tenants:migrate` | Migrates each selected tenant. With shared isolation, it migrates the shared tables once. With `hybrid`, it migrates the shared database once and then each selected dedicated tenant. |
 | `tenants:rollback [--batches=N]` | Rolls back tenant migrations. This needs a `down` registered with `TenancyBuilder::down`. |
 | `tenants:seed` | Runs the seeders. |
 | `tenants:run <command> [args..]` | Runs any command once per tenant, in a child process with `TENANCY_TENANT` set. |
 | `tenants:maintenance on\|off [--message] [--retry-after] [--secret]` | Turns maintenance mode on or off. |
 | `tenants:purge --tenant=ID [--dry-run] [--confirm=ID]` | Shows the plan, asks for confirmation, then purges. |
+| `tenants:promote --tenant=ID [--settle=SECONDS]` | `hybrid` only: moves a shared tenant into its own database. Run it again to resume. |
 
 The flags work like this:
 

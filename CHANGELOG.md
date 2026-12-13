@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Hybrid isolation (`TENANCY_ISOLATION=hybrid`, PostgreSQL). Each tenant is either **shared**,
+  with its rows in one database isolated by row-level security, or **dedicated**, with a database
+  of its own. The placement is stored in `data.tenancy_placement` and defaults to
+  `TENANCY_HYBRID_DEFAULT`. It comes with:
+  - a `Hybrid` bootstrapper;
+  - `TenancyBuilder::tenant_table` to declare the tenant tables;
+  - placement-aware provisioning, `tenants:migrate` / `tenants:rollback` and purge;
+  - `tenants:promote` (`tenancy::hybrid::promote`), which moves a shared tenant into its own
+    database and can be resumed after a failure.
+
+  Deleting shared rows refuses a role that bypasses row-level security, and refuses when a policy
+  table isn't declared.
+
 ### Fixed
 
 - A job dispatched inside a tenant was written to the **tenant's** `jobs` table, which no worker

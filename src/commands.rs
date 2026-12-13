@@ -29,6 +29,25 @@ pub fn register(app: &mut Registrar) {
     commands.add::<RunForTenants>();
     commands.add::<TenantMaintenance>();
     commands.add::<PurgeTenant>();
+    commands.add::<PromoteTenant>();
+}
+
+/// Under hybrid isolation, migrate (or roll back) the shared database once, then keep only the
+/// dedicated tenants of `tenants` for the per-tenant run.
+fn dedicated_only(tenancy: &Tenancy, tenants: Vec<Tenant>, console: &mut Console) -> Vec<Tenant> {
+    if !tenancy.is_hybrid() {
+        return tenants;
+    }
+    let (shared, dedicated): (Vec<Tenant>, Vec<Tenant>) = tenants
+        .into_iter()
+        .partition(|tenant| tenancy.is_shared_tenant(tenant));
+    if !shared.is_empty() {
+        console.line(format!(
+            "{} shared tenants use the shared database's tables",
+            shared.len()
+        ));
+    }
+    dedicated
 }
 
 /// Which tenants a command acts on.
@@ -206,7 +225,15 @@ impl MigrateTenants {
             ));
             return Ok(0);
         }
+        if tenancy.is_hybrid() {
+            let report = tenancy.migrate_shared().await?;
+            console.success(format!(
+                "Shared database: {} migrations ran",
+                report.migrations.len()
+            ));
+        }
         let tenants = self.selection.resolve(&tenancy).await?;
+        let tenants = dedicated_only(&tenancy, tenants, console);
         let summary = self
             .options
             .runner(&tenancy)
@@ -254,7 +281,15 @@ impl RollbackTenants {
             ));
             return Ok(0);
         }
+        if tenancy.is_hybrid() {
+            let report = tenancy.rollback_shared(self.batches).await?;
+            console.success(format!(
+                "Shared database: {} migrations rolled back",
+                report.migrations.len()
+            ));
+        }
         let tenants = self.selection.resolve(&tenancy).await?;
+        let tenants = dedicated_only(&tenancy, tenants, console);
         let batches = self.batches;
         let summary = self
             .options
@@ -552,6 +587,47 @@ impl PurgeTenant {
         }
         console.success(format!("Tenant {} purged.", plan.tenant.id));
         Ok(0)
+    }
+}
+
+/// Move a shared tenant into a database of its own (hybrid isolation). Running it again resumes
+/// an unfinished promotion.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:promote")]
+pub struct PromoteTenant {
+    /// The tenant to move.
+    #[arg(long = "tenant", value_name = "ID")]
+    tenant: String,
+    /// Seconds to wait after maintenance starts and after the switch, so other processes see
+    /// them (default: the resolver cache TTL).
+    #[arg(long, value_name = "SECONDS")]
+    settle: Option<u64>,
+}
+
+#[laravel::console::command]
+impl PromoteTenant {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let id = TenantId::parse(tenancy.config().id_kind, self.tenant.trim())?;
+        let mut options = crate::hybrid::PromoteOptions::new(&tenancy);
+        if let Some(seconds) = self.settle {
+            options.settle = std::time::Duration::from_secs(seconds);
+        }
+        match crate::hybrid::promote(&tenancy, &id, &options).await {
+            Ok(report) => {
+                for step in &report.steps {
+                    console.line(format!("  {step}"));
+                }
+                console.success(format!("Tenant {id} has its own database."));
+                Ok(0)
+            }
+            Err(error) => {
+                console.error(format!(
+                    "The promotion stopped: {error}. The tenant stays in maintenance; run the command again to resume."
+                ));
+                Ok(1)
+            }
+        }
     }
 }
 
