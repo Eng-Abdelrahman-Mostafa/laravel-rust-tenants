@@ -1,8 +1,459 @@
 //! The `tenants:*` console commands.
+//!
+//! Every command that acts on tenants takes the same selection flags ([`TenantSelection`]):
+//! `--tenant <id>` (repeatable), `--tenants a,b,c`, `--all`, and `--type <type>` to filter. Commands
+//! that run per tenant use [`TenantRunner`]: a failing tenant is reported and the others continue
+//! (`--stop-on-failure` skips the rest instead), at most `--concurrency` run at once, a summary is
+//! printed, and the exit code is non-zero when any tenant failed.
 
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use laravel::console::{Console, clap};
 use laravel::container::Registrar;
+use serde_json::{Map, Value as Json};
 
-/// Register the commands.
+use crate::error::{Result, TenancyError};
+use crate::id::TenantId;
+use crate::model::{Maintenance, Tenant, keys};
+use crate::runner::{Outcome, Status, Summary, TenantRunner};
+use crate::tenancy::Tenancy;
+
+/// Register every command.
 pub fn register(app: &mut Registrar) {
-    let _ = app;
+    let commands = app.commands();
+    commands.add::<ListTenants>();
+    commands.add::<MigrateTenants>();
+    commands.add::<RollbackTenants>();
+    commands.add::<SeedTenants>();
+    commands.add::<RunForTenants>();
+    commands.add::<TenantMaintenance>();
+    commands.add::<PurgeTenant>();
+}
+
+/// Which tenants a command acts on.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct TenantSelection {
+    /// A tenant id. Repeat for several.
+    #[arg(long = "tenant", value_name = "ID")]
+    pub tenant: Vec<String>,
+    /// Comma-separated tenant ids.
+    #[arg(long, value_name = "IDS", value_delimiter = ',')]
+    pub tenants: Vec<String>,
+    /// Every tenant.
+    #[arg(long)]
+    pub all: bool,
+    /// Only tenants of this type.
+    #[arg(long = "type", value_name = "TYPE")]
+    pub tenant_type: Option<String>,
+}
+
+impl TenantSelection {
+    /// The selected tenants, in id order.
+    ///
+    /// # Errors
+    ///
+    /// Fails when nothing is selected, an id is invalid or unknown, or on database errors.
+    pub async fn resolve(&self, tenancy: &Tenancy) -> Result<Vec<Tenant>> {
+        let store = tenancy.store();
+        let ids: Vec<&String> = self.tenant.iter().chain(&self.tenants).filter(|id| !id.trim().is_empty()).collect();
+        if self.all && !ids.is_empty() {
+            return Err(TenancyError::Config("use either --all or tenant ids, not both".into()).into());
+        }
+        let tenants = if self.all {
+            store.all(self.tenant_type.as_deref()).await?
+        } else if ids.is_empty() {
+            return Err(TenancyError::Config("choose tenants with --tenant, --tenants or --all".into()).into());
+        } else {
+            let mut tenants = Vec::new();
+            for id in ids {
+                let id = TenantId::parse(tenancy.config().id_kind, id.trim())?;
+                let tenant = store.find_or_fail(&id).await?;
+                if tenants.iter().all(|known: &Tenant| known.id != tenant.id) {
+                    tenants.push(tenant);
+                }
+            }
+            match &self.tenant_type {
+                Some(kind) => tenants.into_iter().filter(|tenant| tenant.tenant_type.as_deref() == Some(kind)).collect(),
+                None => tenants,
+            }
+        };
+        Ok(tenants)
+    }
+}
+
+/// Options for commands that run per tenant.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct RunOptions {
+    /// How many tenants run at once (default: TENANCY_CONCURRENCY, 4).
+    #[arg(long, value_name = "N")]
+    pub concurrency: Option<usize>,
+    /// Skip the remaining tenants after the first failure.
+    #[arg(long)]
+    pub stop_on_failure: bool,
+}
+
+impl RunOptions {
+    fn runner(&self, tenancy: &Tenancy) -> TenantRunner {
+        let runner = TenantRunner::new(tenancy).stop_on_failure(self.stop_on_failure);
+        match self.concurrency {
+            Some(n) => runner.concurrency(n),
+            None => runner,
+        }
+    }
+}
+
+fn report(console: &mut Console) -> impl FnMut(&Outcome) + '_ {
+    |outcome| {
+        let elapsed = format!("{:.0?}", outcome.elapsed);
+        match &outcome.status {
+            Status::Succeeded(message) => console.success(format!("[{}] {message} ({elapsed})", outcome.tenant_id)),
+            Status::Failed(message) => console.error(format!("[{}] {message}", outcome.tenant_id)),
+            Status::Skipped => console.warn(format!("[{}] skipped", outcome.tenant_id)),
+        }
+    }
+}
+
+fn finish(console: &mut Console, summary: &Summary) -> u8 {
+    if summary.exit_code() == 0 {
+        console.info(summary.line());
+    } else {
+        console.error(summary.line());
+    }
+    summary.exit_code()
+}
+
+async fn tenancy() -> Result<Tenancy> {
+    Tenancy::current_instance().await
+}
+
+/// List tenants and their domains.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:list")]
+pub struct ListTenants {
+    /// Only tenants of this type.
+    #[arg(long = "type", value_name = "TYPE")]
+    tenant_type: Option<String>,
+}
+
+#[laravel::console::command]
+impl ListTenants {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let store = tenancy.store();
+        let tenants = store.all(self.tenant_type.as_deref()).await?;
+        let mut rows = Vec::with_capacity(tenants.len());
+        for tenant in &tenants {
+            let domains = store.domains(&tenant.id).await?;
+            let domains = domains.iter().map(|domain| domain.domain.as_str()).collect::<Vec<_>>().join(", ");
+            let maintenance = if tenant.maintenance().is_some() { "yes" } else { "" };
+            rows.push([
+                tenant.id.to_string(),
+                tenant.tenant_type.clone().unwrap_or_default(),
+                domains,
+                maintenance.to_owned(),
+            ]);
+        }
+        console.table(["ID", "Type", "Domains", "Maintenance"], rows);
+        console.info(format!("{} tenants", tenants.len()));
+        Ok(0)
+    }
+}
+
+/// Run the tenant migrations.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:migrate")]
+pub struct MigrateTenants {
+    #[command(flatten)]
+    selection: TenantSelection,
+    #[command(flatten)]
+    options: RunOptions,
+}
+
+#[laravel::console::command]
+impl MigrateTenants {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        if tenancy.shares_tenant_database() {
+            // One shared database: migrate it once, whatever the selection.
+            let report = tenancy.migrate_shared().await?;
+            console.success(format!("Shared tenant tables: {} migrations ran", report.migrations.len()));
+            return Ok(0);
+        }
+        let tenants = self.selection.resolve(&tenancy).await?;
+        let summary = self
+            .options
+            .runner(&tenancy)
+            .run(
+                tenants,
+                |tenant| {
+                    let tenancy = tenancy.clone();
+                    async move {
+                        let report = tenancy.migrate(tenant).await?;
+                        Ok(match report.migrations.len() {
+                            0 => "nothing to migrate".to_owned(),
+                            n => format!("{n} migrations ran"),
+                        })
+                    }
+                },
+                report(console),
+            )
+            .await;
+        Ok(finish(console, &summary))
+    }
+}
+
+/// Roll back the tenant migrations (needs a `down` for each one).
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:rollback")]
+pub struct RollbackTenants {
+    #[command(flatten)]
+    selection: TenantSelection,
+    #[command(flatten)]
+    options: RunOptions,
+    /// How many batches to roll back.
+    #[arg(long, default_value_t = 1)]
+    batches: usize,
+}
+
+#[laravel::console::command]
+impl RollbackTenants {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        if tenancy.shares_tenant_database() {
+            let report = tenancy.rollback_shared(self.batches).await?;
+            console.success(format!("Shared tenant tables: {} migrations rolled back", report.migrations.len()));
+            return Ok(0);
+        }
+        let tenants = self.selection.resolve(&tenancy).await?;
+        let batches = self.batches;
+        let summary = self
+            .options
+            .runner(&tenancy)
+            .run(
+                tenants,
+                |tenant| {
+                    let tenancy = tenancy.clone();
+                    async move {
+                        let report = tenancy.rollback(tenant, batches).await?;
+                        Ok(format!("{} migrations rolled back", report.migrations.len()))
+                    }
+                },
+                report(console),
+            )
+            .await;
+        Ok(finish(console, &summary))
+    }
+}
+
+/// Run the tenant seeders.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:seed")]
+pub struct SeedTenants {
+    #[command(flatten)]
+    selection: TenantSelection,
+    #[command(flatten)]
+    options: RunOptions,
+}
+
+#[laravel::console::command]
+impl SeedTenants {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let tenants = self.selection.resolve(&tenancy).await?;
+        let summary = self
+            .options
+            .runner(&tenancy)
+            .run(
+                tenants,
+                |tenant| {
+                    let tenancy = tenancy.clone();
+                    async move {
+                        let seeded = tenancy.seed(tenant).await?;
+                        Ok(format!("{} seeders ran", seeded.len()))
+                    }
+                },
+                report(console),
+            )
+            .await;
+        Ok(finish(console, &summary))
+    }
+}
+
+/// Run another console command once per tenant.
+///
+/// Each run is a separate process (`<this binary> --no-interaction <command> <args>`) started with
+/// `TENANCY_TENANT=<id>`, so the command runs entirely inside that tenant: the provider enters the
+/// tenant at boot, before the command starts.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:run")]
+pub struct RunForTenants {
+    #[command(flatten)]
+    selection: TenantSelection,
+    #[command(flatten)]
+    options: RunOptions,
+    /// The command to run, and its arguments.
+    #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
+}
+
+#[laravel::console::command]
+impl RunForTenants {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let tenants = self.selection.resolve(&tenancy).await?;
+        let exe = std::env::current_exe().map_err(laravel::Error::from)?;
+        let command = Arc::new(self.command);
+        let summary = self
+            .options
+            .runner(&tenancy)
+            .run(
+                tenants,
+                |tenant| {
+                    let exe = exe.clone();
+                    let command = Arc::clone(&command);
+                    async move {
+                        let output = tokio::process::Command::new(exe)
+                            .arg("--no-interaction")
+                            .args(command.iter())
+                            .env(crate::provider::PROCESS_TENANT_ENV, tenant.id.to_string())
+                            .kill_on_drop(true)
+                            .output()
+                            .await
+                            .map_err(laravel::Error::from)?;
+                        let tail = |bytes: &[u8]| {
+                            String::from_utf8_lossy(bytes).lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim().to_owned()
+                        };
+                        if output.status.success() {
+                            Ok(tail(&output.stdout))
+                        } else {
+                            let mut message = format!("exited with {}", output.status);
+                            let detail = tail(&output.stderr);
+                            if !detail.is_empty() {
+                                let _ = write!(message, ": {detail}");
+                            }
+                            Err(TenancyError::Config(message).into())
+                        }
+                    }
+                },
+                report(console),
+            )
+            .await;
+        Ok(finish(console, &summary))
+    }
+}
+
+/// Whether to turn maintenance on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Switch {
+    /// Turn it on.
+    On,
+    /// Turn it off.
+    Off,
+}
+
+/// Put tenants into maintenance mode, or take them out.
+///
+/// Every route behind `InitializeTenancy` answers 503 for a tenant in maintenance, unless the
+/// request carries the bypass secret.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:maintenance")]
+pub struct TenantMaintenance {
+    /// `on` or `off`.
+    #[arg(value_enum)]
+    switch: Switch,
+    #[command(flatten)]
+    selection: TenantSelection,
+    /// The message in the 503 response.
+    #[arg(long)]
+    message: Option<String>,
+    /// Seconds for the `Retry-After` header.
+    #[arg(long)]
+    retry_after: Option<u64>,
+    /// A secret that bypasses maintenance (header `X-Tenancy-Bypass` or cookie `tenancy_bypass`).
+    #[arg(long)]
+    secret: Option<String>,
+}
+
+#[laravel::console::command]
+impl TenantMaintenance {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let tenants = self.selection.resolve(&tenancy).await?;
+        let value = match self.switch {
+            Switch::On => serde_json::to_value(Maintenance {
+                message: self.message.clone(),
+                retry_after: self.retry_after,
+                secret: self.secret.clone(),
+            })
+            .map_err(laravel::Error::from)?,
+            Switch::Off => Json::Null,
+        };
+        let store = tenancy.store();
+        for tenant in &tenants {
+            let mut patch = Map::new();
+            patch.insert(keys::MAINTENANCE.to_owned(), value.clone());
+            store.merge_data(&tenant.id, patch).await?;
+            console.success(format!(
+                "[{}] maintenance {}",
+                tenant.id,
+                if self.switch == Switch::On { "on" } else { "off" }
+            ));
+        }
+        Ok(0)
+    }
+}
+
+/// Delete a tenant and everything it owns, after a preview and a typed confirmation.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:purge")]
+pub struct PurgeTenant {
+    /// The tenant to purge.
+    #[arg(long = "tenant", value_name = "ID")]
+    tenant: String,
+    /// Show the plan and stop.
+    #[arg(long)]
+    dry_run: bool,
+    /// The tenant id, typed again, for unattended runs.
+    #[arg(long, value_name = "ID")]
+    confirm: Option<String>,
+}
+
+#[laravel::console::command]
+impl PurgeTenant {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let id = TenantId::parse(tenancy.config().id_kind, self.tenant.trim())?;
+        let tenant = tenancy.store().find_or_fail(&id).await?;
+        let plan = crate::purge::preview(&tenancy, &tenant).await?;
+        for line in plan.lines() {
+            console.line(line);
+        }
+        if !plan.allowed() {
+            console.error("The purge is refused.");
+            return Ok(1);
+        }
+        if self.dry_run {
+            console.info("Dry run: nothing was deleted.");
+            return Ok(0);
+        }
+        let confirmation = match self.confirm {
+            Some(confirmation) => confirmation,
+            None if console.is_interactive() => {
+                console
+                    .ask(format!("Type the tenant id ({}) to delete it permanently", plan.confirmation()))
+                    .await?
+            }
+            None => {
+                console.error("Pass --confirm=<tenant id> to purge without a prompt.");
+                return Ok(1);
+            }
+        };
+        let report = crate::purge::purge(&tenancy, &plan, &confirmation).await?;
+        for step in &report.steps {
+            console.line(format!("  {step}"));
+        }
+        console.success(format!("Tenant {} purged.", plan.tenant.id));
+        Ok(0)
+    }
 }

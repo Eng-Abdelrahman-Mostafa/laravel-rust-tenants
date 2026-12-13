@@ -326,3 +326,79 @@ async fn purge_previews_confirms_and_tears_down() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_select_isolate_failures_and_summarize() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("cli", common::default_tenancy).create();
+    common::with_central(&app, "cli", async |tenancy: Tenancy| {
+        let provisioner = Provisioner::new(tenancy.clone());
+        let acme = provisioner.provision(Tenant::new(0).with_type("school")).await.unwrap();
+        let globex = provisioner.provision(Tenant::new(0).with_type("company")).await.unwrap();
+        let initech = provisioner.provision(Tenant::new(0).with_type("school")).await.unwrap();
+
+        app.command("tenants:list")
+            .await
+            .assert_successful()
+            .assert_output_contains("school")
+            .assert_output_contains("company");
+
+        // A selection is required.
+        app.command("tenants:migrate").await.assert_failed();
+        // Unknown tenants are an error, not a silent no-op.
+        app.command("tenants:migrate --tenant 999").await.assert_failed();
+
+        app.command("tenants:migrate --all")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("3 succeeded, 0 failed, 0 skipped");
+        app.command("tenants:migrate --all --type=school")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("2 succeeded");
+
+        // Break one tenant: the others still run, and the exit code says something failed.
+        tenancy.admin().close_pools(&globex);
+        let globex_db = tenancy::bootstrap::database::database_name(&tenancy, &globex).unwrap();
+        tenancy.admin().drop_database(&globex_db).await.unwrap();
+        app.command(&format!("tenants:migrate --tenants {},{},{}", acme.id, globex.id, initech.id))
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("2 succeeded, 1 failed, 0 skipped");
+        app.command(&format!(
+            "tenants:migrate --tenants {},{} --concurrency 1 --stop-on-failure",
+            globex.id, initech.id
+        ))
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("1 failed, 1 skipped");
+        tenancy.admin().create_database(&globex_db).await.unwrap();
+
+        app.command(&format!("tenants:maintenance on --tenant {} --message Upgrading --retry-after 60", acme.id))
+            .await
+            .assert_successful();
+        let maintenance = tenancy.store().find(&acme.id).await.unwrap().unwrap().maintenance().unwrap();
+        assert_eq!(maintenance.message.as_deref(), Some("Upgrading"));
+        assert_eq!(maintenance.retry_after, Some(60));
+        app.command(&format!("tenants:maintenance off --tenant {}", acme.id))
+            .await
+            .assert_successful();
+        assert!(tenancy.store().find(&acme.id).await.unwrap().unwrap().maintenance().is_none());
+
+        app.command(&format!("tenants:purge --tenant {} --dry-run", initech.id))
+            .await
+            .assert_successful()
+            .assert_output_contains("Database:");
+        assert!(tenancy.store().find(&initech.id).await.unwrap().is_some());
+        app.command(&format!("tenants:purge --tenant {} --confirm wrong", initech.id))
+            .await
+            .assert_failed();
+        app.command(&format!("tenants:purge --tenant {} --confirm {}", initech.id, initech.id))
+            .await
+            .assert_successful();
+        assert!(tenancy.store().find(&initech.id).await.unwrap().is_none());
+    })
+    .await;
+}
