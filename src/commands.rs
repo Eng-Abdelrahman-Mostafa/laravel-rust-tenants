@@ -340,6 +340,18 @@ pub struct RunForTenants {
 impl RunForTenants {
     async fn handle(self, console: &mut Console) -> Result<u8> {
         let tenancy = tenancy().await?;
+        if self.without_overlapping
+            && let Some((store, driver)) = crate::cache::central_store_unshared()
+        {
+            // Every run is its own process (the scheduler starts one per minute), so a lock in a
+            // per-process store would never be seen by the next run.
+            return Err(TenancyError::Config(format!(
+                "--without-overlapping needs a cache store that every process shares, but the \
+                 central cache store `{store}` uses the `{driver}` driver; use database or redis \
+                 (set CACHE_STORE, or TENANCY_CENTRAL_CACHE_STORE)"
+            ))
+            .into());
+        }
         let mut tenants = self.selection.resolve(&tenancy).await?;
         if let Some(at) = &self.tenant_time {
             let mut due = Vec::new();

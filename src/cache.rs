@@ -215,6 +215,27 @@ pub fn tenant() -> Result<Repository> {
     laravel::cache::store(STORE)
 }
 
+/// The central store's name and, when it can't hold a lock between processes (`memory` keeps it
+/// inside one process, `discard` keeps nothing), its driver.
+pub(crate) fn central_store_unshared() -> Option<(String, &'static str)> {
+    let config = laravel::config();
+    let tenancy = config
+        .get::<crate::TenancyConfig>()
+        .cloned()
+        .unwrap_or_default();
+    let cache = config.section::<Cache>();
+    let name = tenancy
+        .cache
+        .central_store
+        .clone()
+        .unwrap_or_else(|| inner_store_name(&tenancy, cache));
+    match cache.stores.get(&name) {
+        Some(StoreConfig::Memory) => Some((name, "memory")),
+        Some(StoreConfig::Discard) => Some((name, "discard")),
+        _ => None,
+    }
+}
+
 /// The central repository: `TenancyConfig::cache.central_store`, or the inner store. Keys are
 /// never namespaced by tenant, so every tenant and the central app see the same values.
 ///

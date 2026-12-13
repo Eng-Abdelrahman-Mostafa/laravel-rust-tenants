@@ -118,6 +118,11 @@ impl Middleware for InTenant {
 /// Job middleware that keeps two jobs with the same key from running at once **for the same
 /// tenant**, using a lock in the central cache store named `tenant:<id>:<key>`. A job that finds
 /// the lock taken is released back onto the queue after `retry_after`.
+///
+/// A release counts as a try (the framework's `tries` counts releases), so a job with the default
+/// single try **fails** the first time it finds the lock taken. Give such jobs room, for example
+/// `#[job(tries = 5)]`. The lock lives in the central cache store, so every worker that may run
+/// the job must share that store (database or Redis, not `memory`).
 #[derive(Debug, Clone)]
 pub struct WithoutOverlapping {
     tenant: TenantKey,
