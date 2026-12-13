@@ -51,7 +51,8 @@ All notable changes to this project are documented here. The format follows
   the bucket guards, and purge.
 - `scripts/test-services.sh` starts throwaway MySQL, Redis and MinIO servers as user processes.
   `TENANCY_TEST_STRICT=1` turns skips into failures. A GitHub Actions workflow runs the strict
-  suite against service containers.
+  suite against service containers; it has not run yet.
+- A real `schedule:run` starts a registered `PerTenant` command line for every tenant.
 
 ## [0.1.0] - 2026-12-13
 

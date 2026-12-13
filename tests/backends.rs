@@ -427,11 +427,14 @@ async fn leftovers(backend: Backend, label: &str) {
         for name in matching.iter().chain(&near_misses) {
             admin.create_database(name).await.unwrap();
         }
-        let mut dropped = tenancy::testing::cleanup_leftovers(&tenancy).await.unwrap();
-        dropped.sort();
-        let mut expected = matching.to_vec();
-        expected.sort();
-        assert_eq!(dropped, expected);
+        // (Leftovers of earlier aborted runs may be dropped too; ours must be exactly these.)
+        let dropped = tenancy::testing::cleanup_leftovers(&tenancy).await.unwrap();
+        for name in &matching {
+            assert!(dropped.contains(name), "{name} wasn't dropped: {dropped:?}");
+        }
+        for name in &near_misses {
+            assert!(!dropped.contains(name), "{name} was dropped");
+        }
         for name in &matching {
             assert!(
                 !admin.database_exists(name).await.unwrap(),

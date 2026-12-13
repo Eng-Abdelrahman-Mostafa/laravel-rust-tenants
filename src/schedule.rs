@@ -8,7 +8,7 @@
 //! fn schedule(schedule: &mut Schedule) {
 //!     // Every school tenant, at 08:00 in the tenant's own timezone, never twice at once per tenant.
 //!     schedule
-//!         .command(&tenancy::schedule::PerTenant::new("reports:send")
+//!         .command(tenancy::schedule::PerTenant::new("reports:send")
 //!             .of_type("school")
 //!             .at_tenant_time("08:00")
 //!             .without_overlapping()

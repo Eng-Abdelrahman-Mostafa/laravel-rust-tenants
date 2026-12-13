@@ -60,6 +60,17 @@ fn app(queue: &str, cache: &str) -> ApplicationBuilder {
             commands.add::<NoteCommand>();
             commands.add::<HoldCommand>();
         })
+        // What an application registers to run a command for every tenant each minute.
+        .with_schedule(|schedule, _| {
+            schedule
+                .command(
+                    tenancy::schedule::PerTenant::new("probe:note sched")
+                        .without_overlapping()
+                        .concurrency(2)
+                        .command_line(),
+                )
+                .every_minute();
+        })
 }
 
 fn child_app() -> ApplicationBuilder {
@@ -472,6 +483,14 @@ async fn scenarios(dir: &Path) {
         assert_eq!(notes(&tenancy, &kolkata).await, [format!("sched:{}", id(&kolkata))]);
         assert!(notes(&tenancy, &tokyo).await.is_empty());
         assert!(notes(&tenancy, &utc).await.is_empty());
+        clear_notes(&tenancy, &all).await;
+
+        step("schedule:run starts the PerTenant command line for every tenant");
+        let (ok, text) = output(child(&["schedule:run"], "database", "database")).await;
+        assert!(ok, "{text}");
+        for tenant in all {
+            assert_eq!(notes(&tenancy, tenant).await, [format!("sched:{}", id(tenant))], "{text}");
+        }
         clear_notes(&tenancy, &all).await;
 
         step("--without-overlapping: a second process skips a tenant still running, not others");

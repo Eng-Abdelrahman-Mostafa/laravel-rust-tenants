@@ -56,24 +56,24 @@ crates.io.
 
 | Area | What you get | Tested for real against |
 | --- | --- | --- |
-| Models | `Tenant` (bigint, string or UUID id, a type, custom columns, a JSON `data` column with an atomic merge API) and `Domain` (several per tenant, typed: frontend, backend, admin, custom). The central migrations ship with the crate. | PostgreSQL, MySQL, SQLite |
-| Context | A task-local current tenant. `run` and `central` are re-entrant and restore the outer context when they return, error, panic or are cancelled. A tenant becomes current only after every bootstrapper succeeds, and the finished bootstrappers are rolled back when a later one fails. | PostgreSQL, MySQL, SQLite |
+| Models | `Tenant` (bigint, string or UUID id, a type, custom columns, a JSON `data` column with an atomic merge API) and `Domain` (several per tenant, typed: frontend, backend, admin, custom). The central migrations ship with the crate. | Bigint ids on PostgreSQL, MySQL and SQLite. String and UUID ids and custom columns: unit tests only |
+| Context | A task-local current tenant. `run` and `central` are re-entrant and restore the outer context when they return, error, panic or are cancelled. A tenant becomes current only after every bootstrapper succeeds, and the finished bootstrappers are rolled back when a later one fails. | Nesting and restore on PostgreSQL, MySQL and SQLite; errors, panics and cancellation in-process |
 | Isolation | Database per tenant (LRU pool registry with a cap), schema per tenant (`search_path`), or PostgreSQL row-level security (`set_config` per session or per transaction, plus a policy generator). | Database per tenant: PostgreSQL, MySQL, SQLite. Schema and RLS: PostgreSQL (they are PostgreSQL-only) |
-| Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. | PostgreSQL, MySQL, SQLite |
-| Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. | Domain and header over real HTTP (PostgreSQL); the others in-process |
+| Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. | Database per tenant on PostgreSQL, MySQL and SQLite. Config overrides in-process and on a PostgreSQL queue worker. Storage on local disk and S3 (PostgreSQL). Log context: not asserted |
+| Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. | Domain and header over real HTTP (PostgreSQL). Subdomain, path, query, signed state, lookup, chains and caching: unit tests |
 | Middleware | `InitializeTenancy` (JSON 404 by default, maintenance on every tenant route, universal routes), `PreventAccessFromCentralDomains`, `CentralOnly`. | Real Axum requests for central, tenant and unknown hosts (PostgreSQL) |
-| Events | `TenantCreating/Created/Updated/Deleting/Deleted`, `DomainCreated/Updated/Deleted`, `TenancyInitialized/Bootstrapped/Ended`, `TenantProvisioned/ProvisioningFailed`. | PostgreSQL |
-| Provisioning | One pipeline (row → database/schema → migrate → seed → hooks) with compensation in reverse on failure. `CREATE DATABASE` runs outside any transaction. A queued `ProvisionTenant` job runs it asynchronously. | PostgreSQL, MySQL, SQLite |
+| Events | `TenantCreating/Created/Updated/Deleting/Deleted`, `DomainCreated/Updated/Deleted`, `TenancyInitialized/Bootstrapped/Ended`, `TenantProvisioned/ProvisioningFailed`. | Not asserted by a test yet |
+| Provisioning | One pipeline (row → database/schema → migrate → seed → hooks) with compensation in reverse on failure. `CREATE DATABASE` runs outside any transaction. A queued `ProvisionTenant` job runs it asynchronously. | Pipeline and compensation on PostgreSQL, MySQL and SQLite. The queued `ProvisionTenant` job on PostgreSQL |
 | Purge | A preview, a typed confirmation, guards against shared buckets, and an ordered, idempotent teardown. | PostgreSQL, MySQL, SQLite; S3 purge against MinIO |
 | CLI | `tenants:list`, `tenants:migrate`, `tenants:rollback`, `tenants:seed`, `tenants:run`, `tenants:maintenance`, `tenants:purge`. They share selection flags, isolate failures, run with bounded concurrency, print a summary and exit non-zero when any tenant fails. | Every command on PostgreSQL, MySQL and SQLite; `tenants:run` as real child processes (PostgreSQL) |
-| Scheduling | Per-tenant scheduled commands with a type filter, the tenant's own timezone and per-tenant overlap locks. | `--tenant-time` with an injected clock and `--without-overlapping` across real processes (PostgreSQL, database cache) |
+| Scheduling | Per-tenant scheduled commands with a type filter, the tenant's own timezone and per-tenant overlap locks. | `schedule:run`, `--tenant-time` with an injected clock and `--without-overlapping` across real processes (PostgreSQL, database cache) |
 | Queue | `InTenant` job middleware restores the tenant (its database, cache, files and config) on the worker. Also tenant-scoped unique and overlap keys. | A real `queue:work` process: database driver on PostgreSQL, and Redis |
 | Cache | A `tenant` store namespaced per tenant with versioned flushes (never a global flush), plus an explicit central store. | Isolation, flushes and locks on the memory store; cross-process locks on the database store |
 | Files | A per-tenant local root, or a prefix in a shared S3 bucket, or the tenant's own bucket. Fails closed outside a tenant. | Local disk; S3 against MinIO |
 | Broadcasting | Channel names namespaced by tenant, and fail-closed ownership checks for channel authorization. | Real `/broadcasting/auth` requests with a signing (Reverb) connection |
 | Impersonation | Hashed one-time tokens bound to one tenant, plus helpers that save and restore the session state. | Tokens: PostgreSQL, MySQL, SQLite. Session state over HTTP: PostgreSQL |
 | Sync | Copies rows between central and tenant tables, with upserts on a shared key. | PostgreSQL, MySQL, SQLite |
-| Testing | Per-run database names, a central-only fresh migrate, cleanup of leftovers by exact pattern, and `with_test_tenant`. | PostgreSQL, MySQL, SQLite |
+| Testing | Per-run database names, a central-only fresh migrate, cleanup of leftovers by exact pattern, and `with_test_tenant`. | Names, `fresh_central` and `cleanup_leftovers` on PostgreSQL, MySQL and SQLite. `with_test_tenant` on PostgreSQL |
 
 "Tested for real" means an integration test drives it against that backend or service. See
 [Running the tests](#running-the-tests).
@@ -343,7 +343,7 @@ The flags work like this:
 ## Scheduling
 
 ```rust
-schedule.command(&tenancy::schedule::PerTenant::new("reports:send")
+schedule.command(tenancy::schedule::PerTenant::new("reports:send")
     .of_type("school")          // --type
     .at_tenant_time("08:00")    // the tenant's own timezone, else UTC
     .without_overlapping()      // a lock per tenant, not per task
@@ -499,8 +499,10 @@ cargo clippy --all-targets --all-features -- -D warnings
 - `tests/process.rs` has no libtest harness: the binary is both the test driver and the
   application that `tenants:run` and `queue:work` start as child processes.
 
-CI (`.github/workflows/ci.yml`) runs the strict suite against PostgreSQL, MySQL, Redis and MinIO
-service containers.
+`.github/workflows/ci.yml` runs the strict suite against PostgreSQL, MySQL, Redis and MinIO service
+containers. It has not run yet: GitHub hasn't started its jobs, for account billing reasons. Every
+result above comes from local runs: PostgreSQL 18, MySQL 26.7, Redis 8.6 and MinIO on macOS, as
+user processes started by `scripts/test-services.sh`.
 
 ## Differences from stancl/tenancy
 
