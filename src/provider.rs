@@ -77,6 +77,9 @@ impl ServiceProvider for TenancyServiceProvider {
         if config.get::<TenancyConfig>().is_none() {
             config.set(TenancyConfig::from_env(env));
         }
+        if config.get::<laravel::config::cache::Cache>().is_some() {
+            crate::cache::define_store(config.section_mut::<laravel::config::cache::Cache>());
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -91,6 +94,7 @@ impl ServiceProvider for TenancyServiceProvider {
         if self.migrations {
             app.migrations().add(crate::migrations::central());
         }
+        crate::cache::register_driver(app);
         crate::commands::register(app);
     }
 
