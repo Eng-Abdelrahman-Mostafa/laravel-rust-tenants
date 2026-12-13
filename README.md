@@ -1,0 +1,508 @@
+# laravel-rust-tenants
+
+Multi-tenancy for [Laravel Rust](https://github.com/laravel/rust-framework) applications: one codebase,
+many tenants, each with its own database (or schema, or row-level-security slice), cache namespace,
+files, configuration and log context.
+
+```rust
+use tenancy::{TenancyServiceProvider, middleware::InitializeTenancy};
+
+Application::configure()
+    .with_providers(|providers| {
+        providers.add(TenancyServiceProvider::new().bootstrappers(|builder| {
+            builder.default_bootstrappers().tenant_migrations(tenant_migrations())
+        }));
+    })
+    .with_routing(|routing, _| {
+        routing.web(|route| {
+            route.middleware(InitializeTenancy::new()).group(|route| {
+                route.get("/notes", notes::index); // runs against the tenant's database
+            });
+        });
+    })
+    .run()
+```
+
+The crate is published as `laravel-rust-tenants`. Its library is named `tenancy`, so you write
+`use tenancy::...`. The names `laravel-tenancy` and `laravel-rust-tenancy` were already taken on
+crates.io.
+
+## Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Setup](#setup)
+- [Configuration reference](#configuration-reference)
+- [The tenant context](#the-tenant-context)
+- [Isolation modes and bootstrappers](#isolation-modes-and-bootstrappers)
+- [Identifying tenants](#identifying-tenants)
+- [Middleware](#middleware)
+- [Tenants, domains and data](#tenants-domains-and-data)
+- [Provisioning](#provisioning)
+- [Purging](#purging)
+- [Console commands](#console-commands)
+- [Scheduling](#scheduling)
+- [Queued jobs](#queued-jobs)
+- [Cache](#cache)
+- [Files](#files)
+- [Broadcasting and rate limits](#broadcasting-and-rate-limits)
+- [Impersonation](#impersonation)
+- [Syncing resources](#syncing-resources)
+- [Testing](#testing)
+- [Differences from stancl/tenancy](#differences-from-stancltenancy)
+- [Framework limitations](#framework-limitations)
+
+## Features
+
+| Area | What you get |
+| --- | --- |
+| Models | `Tenant` (bigint, string or UUID id, a type, custom columns, a JSON `data` column with an atomic merge API) and `Domain` (several per tenant, typed: frontend, backend, admin, custom). The central migrations ship with the crate. |
+| Context | A task-local current tenant. `run` and `central` are re-entrant and restore the outer context when they return, error, panic or are cancelled. A tenant becomes current only after every bootstrapper succeeds, and the finished bootstrappers are rolled back when a later one fails. |
+| Isolation | Database per tenant (LRU pool registry with a cap), schema per tenant (`search_path`), or PostgreSQL row-level security (`set_config` per session or per transaction, plus a policy generator). |
+| Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. |
+| Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. |
+| Middleware | `InitializeTenancy` (JSON 404 by default, maintenance on every tenant route, universal routes), `PreventAccessFromCentralDomains`, `CentralOnly`. |
+| Events | `TenantCreating/Created/Updated/Deleting/Deleted`, `DomainCreated/Updated/Deleted`, `TenancyInitialized/Bootstrapped/Ended`, `TenantProvisioned/ProvisioningFailed`. |
+| Provisioning | One pipeline (row → database/schema → migrate → seed → hooks) with compensation in reverse on failure. `CREATE DATABASE` runs outside any transaction. A queued `ProvisionTenant` job runs it asynchronously. |
+| Purge | A preview, a typed confirmation, guards against shared buckets, and an ordered, idempotent teardown. |
+| CLI | `tenants:list`, `tenants:migrate`, `tenants:rollback`, `tenants:seed`, `tenants:run`, `tenants:maintenance`, `tenants:purge`. They share selection flags, isolate failures, run with bounded concurrency, print a summary and exit non-zero when any tenant fails. |
+| Scheduling | Per-tenant scheduled commands with a type filter, the tenant's own timezone and per-tenant overlap locks. |
+| Queue | `InTenant` job middleware restores the tenant (its database, cache, files and config) on the worker. Also tenant-scoped unique and overlap keys. |
+| Cache | A `tenant` store namespaced per tenant with versioned flushes (never a global flush), plus an explicit central store. |
+| Files | A per-tenant local root, or a prefix in a shared S3 bucket, or the tenant's own bucket. Fails closed outside a tenant. |
+| Broadcasting | Channel names namespaced by tenant, and fail-closed ownership checks for channel authorization. |
+| Impersonation | Hashed one-time tokens bound to one tenant, plus helpers that save and restore the session state. |
+| Sync | Copies rows between central and tenant tables, with upserts on a shared key. |
+| Testing | Per-run database names, a central-only fresh migrate, cleanup of leftovers by exact pattern, and `with_test_tenant`. |
+
+### Cargo features
+
+| Feature | Default | Enables |
+| --- | --- | --- |
+| `postgres` | yes | PostgreSQL. Required for schema-per-tenant and row-level security. |
+| `mysql` | no | MySQL and MariaDB (database per tenant). |
+| `sqlite` | no | SQLite (a file per tenant). |
+| `redis` | no | The framework's Redis cache, queue and session drivers. |
+| `s3` | no | S3 disks for tenant files. |
+
+## Installation
+
+```toml
+[dependencies]
+laravel-rust-tenants = { git = "https://github.com/Eng-Abdelrahman-Mostafa/laravel-rust-tenants" }
+```
+
+The crate needs `laravel-rust` 0.3 and Rust 1.99 or later.
+
+## Setup
+
+1. **Register the provider.** It registers the `Tenancy` service, the central migrations, the
+   `tenant` cache driver and the `tenants:*` commands.
+
+   ```rust
+   providers.add(TenancyServiceProvider::new().bootstrappers(|builder| {
+       builder
+           .default_bootstrappers()               // isolation from TENANCY_ISOLATION, + config overrides + log context
+           .bootstrapper(tenancy::storage::Storage) // per-tenant files (optional)
+           .tenant_migrations(tenant_migrations())  // laravel::db::migrations!(fn tenant_migrations = "database/tenant")
+           .seeder("demo", || Box::pin(async { Ok(()) }))
+   }));
+   ```
+
+2. **Set the central domains**, the hosts that serve your central application:
+
+   ```ini
+   TENANCY_CENTRAL_DOMAINS=example.com,admin.example.com
+   ```
+
+3. **Migrate the central database** with `laravel migrate`. This creates `tenants`, `domains`,
+   `tenant_lookups` and `tenant_impersonation_tokens`.
+
+4. **Create a tenant:**
+
+   ```rust
+   let tenant = Provisioner::new(tenancy.clone())
+       .provision_with_domains(Tenant::new(0).with("name", "Acme"), vec![("acme.example.com".into(), DomainKind::Frontend, true)])
+       .await?;
+   ```
+
+5. **Put tenant routes behind `InitializeTenancy`** and central routes behind `CentralOnly`.
+
+A complete runnable application lives in [`examples/minimal`](examples/minimal/main.rs).
+
+## Configuration reference
+
+`TenancyServiceProvider` reads `TenancyConfig::from_env` unless your application already put a
+`TenancyConfig` in the config. Either way, every field can be changed in a `with_config` callback.
+
+| Variable | Field | Default | Meaning |
+| --- | --- | --- | --- |
+| `TENANCY_ID_KIND` | `id_kind` | `bigint` | `bigint`, `string` or `uuid`. |
+| `TENANCY_CENTRAL_DOMAINS` | `central_domains` | none | A comma-separated list of hosts that are never tenants. |
+| `TENANCY_CENTRAL_CONNECTION` | `central_connection` | the app's default | The connection that holds the tenant tables. |
+| `TENANCY_CUSTOM_COLUMNS` | `custom_columns` | none | Real columns on `tenants` that `Tenant::column` / `set_column` read and write. |
+| `TENANCY_ISOLATION` | `database.isolation` | `database` | `database`, `schema`, `rls` or `none`. Any other value means `database`. |
+| `TENANCY_TEMPLATE_CONNECTION` | `database.template_connection` | the central connection | The connection whose settings tenant connections copy. |
+| `TENANCY_DB_PREFIX` / `TENANCY_DB_SUFFIX` | `database.database_prefix` / `_suffix` | `tenant_` / none | Tenant database names. Purge refuses when both are empty. |
+| `TENANCY_SCHEMA_PREFIX` | `database.schema_prefix` | `tenant_` | Tenant schema names. |
+| `TENANCY_MAX_OPEN_POOLS` | `database.max_open_pools` | `50` | The cap on open tenant pools. Idle pools are evicted in LRU order. |
+| `TENANCY_TENANT_POOL_SIZE` | `database.tenant_pool_size` | `5` | Connections per tenant pool. |
+| — | `database.on_registry_full` | `Overflow` | `Overflow` opens past the cap when every pool is busy. `Error` refuses. |
+| — | `database.rls_setting` | `app.tenant_id` | The PostgreSQL setting that RLS policies read. |
+| `TENANCY_CACHE_INNER_STORE` | `cache.inner_store` | the default store | The store that the `tenant` store wraps. |
+| `TENANCY_CENTRAL_CACHE_STORE` | `cache.central_store` | the inner store | The store that `tenancy::cache::central()` returns. |
+| `TENANCY_STORAGE_ROOT` | `storage.local_root` | `storage/tenants` | The parent directory of tenant directories, relative to the base path. |
+| `TENANCY_S3_DISK` | `storage.s3_disk` | none | An S3 disk whose bucket tenants share under `tenants/<id>/`. |
+| `TENANCY_CENTRAL_BUCKET` | `storage.central_bucket` | none | A bucket that no tenant may claim or purge. |
+| `TENANCY_CONCURRENCY` | `concurrency` | `4` | The default number of tenants the CLI and runner process at once. |
+| `TENANCY_SIGNING_KEY` | `signing_key` | `APP_KEY` | The HMAC key for signed OAuth `state`. |
+| `TENANCY_TENANT` | — | — | Set on a process to run that whole process inside one tenant (`tenants:run` sets it). |
+| — | `resolver_cache_ttl` | 60 s | How long resolvers cache a lookup. Misses are cached for at most 5 s. |
+| — | `tenants_table`, `domains_table`, `lookups_table`, `tokens_table` | `tenants`, `domains`, `tenant_lookups`, `tenant_impersonation_tokens` | Table names. |
+
+## The tenant context
+
+```rust
+tenancy.run(tenant, async {
+    tenancy::current_id();          // Some(7)
+    tenancy::db::connection()?;     // the tenant's connection
+    tenancy.central(async { /* back in central, temporarily */ }).await;
+    tenancy.run(other, async { /* tenant 8, then back to 7 */ }).await;
+}).await?;                          // back to whatever was current before
+```
+
+- The current tenant is a **Tokio task-local**. Concurrent scopes on one task each see their own
+  tenant.
+- `run` bootstraps **before** the tenant becomes current. If bootstrapper 3 of 4 fails, 2 and 1 are
+  reverted, the error says which one failed, and the closure never runs.
+- Revert always runs: on success, on error, on panic (the panic is then resumed) and on
+  cancellation (a guard reverts in the background).
+- `tokio::spawn` doesn't carry task-locals. Use `tenancy::spawn`, which carries the tenant, the
+  framework context and the tracing span. To catch stray spawns, put this in your application's
+  `clippy.toml`:
+
+  ```toml
+  disallowed-methods = [
+      { path = "tokio::spawn", reason = "use tenancy::spawn so the task keeps its tenant" },
+      { path = "tokio::task::spawn", reason = "use tenancy::spawn so the task keeps its tenant" },
+  ]
+  ```
+
+- `tenancy::current()`, `current_id()`, `is_tenant()`, `require()` and `scoped::<T>()` read the
+  context. `scoped` returns values the bootstrappers left, such as `Overrides` or `TenantDisk`.
+
+## Isolation modes and bootstrappers
+
+| Mode | Bootstrapper | How it isolates |
+| --- | --- | --- |
+| `database` | `DatabasePerTenant` | Each tenant's own database. Pools live in an LRU registry capped at `max_open_pools`. Only idle pools are evicted. |
+| `schema` | `SchemaPerTenant` | One database, one schema per tenant. The search path is the tenant schema, plus an optional shared schema and never `public`. |
+| `rls` | `RowLevelSecurity` | One database and shared tables. `RlsMode::SessionPool` (the default) runs `set_config('app.tenant_id', id, false)` when a connection opens. `RlsMode::TransactionLocal` uses only `tenancy::db::transaction`, which runs the `SET LOCAL` equivalent. |
+| `none` | — | Nothing database-level. Use it with your own bootstrappers. |
+
+For RLS, generate the policies in each tenant-table migration:
+
+```rust
+tenancy::rls::enable(tx, &tenancy::rls::Policy::new("notes")).await?;
+```
+
+This enables and forces RLS, and creates a `USING` + `WITH CHECK` policy on `tenant_id` against
+`NULLIF(current_setting('app.tenant_id', true), '')`. It also defaults `tenant_id` to the setting.
+With no tenant set, the table returns nothing and refuses inserts. **Connect as a role without
+`SUPERUSER` or `BYPASSRLS`**, or the policies don't apply. The integration tests do exactly that
+with a throwaway role.
+
+Other bootstrappers:
+
+- `ConfigOverrides` maps tenant data or columns onto config keys, for example
+  `.map_data("mail.from", "mail_from")`. Timezone and locale are mapped by default. Read the
+  values with `tenancy::overrides::<String>("mail.from")`.
+- `LogContext` mirrors `tenant_id` into the framework's log context and restores it afterwards.
+- `Storage` provides the tenant's disk (see [Files](#files)).
+
+Write your own by implementing `Bootstrapper` (`name`, `bootstrap(&Tenant, &mut Scope)`, and
+optionally `revert`).
+
+## Identifying tenants
+
+| Resolver | Reads |
+| --- | --- |
+| `DomainResolver` | The full host, against `domains`. |
+| `SubdomainResolver::new(["example.com"])` | The first label under a base domain. |
+| `PathResolver::new().segment(0)` | A path segment. |
+| `HeaderResolver::new()` | `X-Tenant-Id`, or the header you name with `::header(..)`. |
+| `QueryResolver::new()` | `?tenant=`, or the parameter you name with `::param(..)`. |
+| `SignedStateResolver::new(key)` | An HMAC-signed OAuth `state` that carries the tenant id. Create it with `.state(id, ttl, extra)`. |
+| `LookupResolver::new(source, ..)` / `::header(source, header)` | A `tenant_lookups` row, for example a Stripe account id in a webhook. |
+| `Chain::new().then(a).then(b)` | Each resolver in turn, until one decides. |
+| `Cached::new(inner, ttl)` | Any resolver, with caching. Store mutations invalidate it, and so do `invalidate_tenant`, `invalidate_host` and `flush_caches`. |
+
+## Middleware
+
+- `InitializeTenancy::new()` resolves the tenant (by default a cached `DomainResolver`) and runs
+  the rest of the request inside it.
+  - **Not found:** it answers `{"message":"Tenant not found."}` with status 404. It never puts
+    database names or errors in the response. Pass `.on_fail(OnFail::respond(..))` for your own
+    response.
+  - **Maintenance:** it answers 503 with `Retry-After` on **every** tenant route while the tenant
+    is in maintenance. The `X-Tenancy-Bypass` header or the `tenancy_bypass` cookie, compared in
+    constant time, gets through. Use `.without_maintenance()` to opt a group out.
+  - **Universal routes:** with `.universal()`, central hosts pass through in central context.
+- `PreventAccessFromCentralDomains` returns 404 for central hosts.
+- `CentralOnly` accepts only central hosts and runs the request in explicit central context. It
+  checks the host once.
+
+## Tenants, domains and data
+
+```rust
+let store = tenancy.store();
+let mut tenant = store.find_or_fail(&id).await?;
+tenant.set("plan", "pro");                         // the JSON data column
+tenant.set_column(&config.custom_columns, "region", "eu")?; // a declared real column
+store.save(&tenant).await?;
+store.merge_data(&id, patch).await?;               // atomic JSON merge; null removes a key
+store.add_domain(&id, "acme.example.com", DomainKind::Frontend, true).await?;
+store.set_lookup("stripe", "acct_123", &id).await?;
+```
+
+Domains are normalized to lowercase with the port removed. A domain that is central or already
+taken is refused.
+
+## Provisioning
+
+`Provisioner::new(tenancy).provision(tenant)` runs these steps:
+
+1. `TenantRow` inserts the row and the domains.
+2. `Database` creates the database or schema. This runs outside any transaction.
+3. `Migrate` runs the tenant migrations. It is skipped for shared databases.
+4. `Seed` runs the seeders.
+5. The hooks run: `.hook(name, f)` on the provisioner, or `provision_hook` on the builder.
+
+When a step fails, the completed steps are compensated **in reverse**: the database is dropped and
+the row is deleted. You then get `ProvisioningFailed { step, compensation }`, which says what was
+undone and what couldn't be. `TenantProvisioned` or `TenantProvisioningFailed` is dispatched.
+
+For sign-ups that shouldn't wait, dispatch the queued job:
+
+```rust
+ProvisionTenant::new(Tenant::new(0)).domain("acme.example.com", DomainKind::Frontend, true).dispatch().await?;
+```
+
+## Purging
+
+```rust
+let plan = tenancy::purge::preview(&tenancy, &tenant).await?;   // read-only
+println!("{}", plan.lines().join("\n"));
+tenancy::purge::purge(&tenancy, &plan, typed_by_operator).await?;
+```
+
+- **Confirmation:** the operator must type the tenant id.
+- **Refusals:** the purge is refused when the tenant's bucket is the central bucket, another
+  tenant's bucket, or any configured disk's bucket. It is also refused when the local root isn't a
+  direct child of the tenants root, when the database name has neither a prefix nor a suffix, or
+  when the schema is `public`.
+- **Stale plans:** `purge` rebuilds the plan itself and refuses when it differs from the one the
+  operator saw.
+- **Order:**
+  1. `TenantDeleting`
+  2. domains
+  3. cache version bump
+  4. files
+  5. pools and database or schema
+  6. row and lookups
+  7. `TenantDeleted`
+
+  Every step is idempotent, so you can re-run a purge that failed half-way.
+
+## Console commands
+
+| Command | Does |
+| --- | --- |
+| `tenants:list [--type=T]` | Lists tenants, their domains and their maintenance state. |
+| `tenants:migrate` | Migrates each selected tenant. With shared isolation, it migrates the shared tables once. |
+| `tenants:rollback [--batches=N]` | Rolls back tenant migrations. This needs a `down` registered with `TenancyBuilder::down`. |
+| `tenants:seed` | Runs the seeders. |
+| `tenants:run <command> [args..]` | Runs any command once per tenant, in a child process with `TENANCY_TENANT` set. |
+| `tenants:maintenance on\|off [--message] [--retry-after] [--secret]` | Turns maintenance mode on or off. |
+| `tenants:purge --tenant=ID [--dry-run] [--confirm=ID]` | Shows the plan, asks for confirmation, then purges. |
+
+The flags work like this:
+
+- **Selecting tenants:** `--tenant=ID` (repeatable), `--tenants=a,b`, `--all`, and `--type=T` to
+  filter. Nothing selected is an error, and so is an unknown id.
+- **Running:** per-tenant commands also take `--concurrency=N` and `--stop-on-failure`. By default
+  a failing tenant is reported and the rest **continue**.
+- **Exit status:** every run ends with `N succeeded, N failed, N skipped`, and the exit code is `1`
+  if anything failed.
+
+`TenantRunner` is the same engine, for your own commands.
+
+## Scheduling
+
+```rust
+schedule.command(&tenancy::schedule::PerTenant::new("reports:send")
+    .of_type("school")          // --type
+    .at_tenant_time("08:00")    // the tenant's own timezone, else UTC
+    .without_overlapping()      // a lock per tenant, not per task
+    .command_line()).every_minute();
+```
+
+## Queued jobs
+
+```rust
+#[derive(Queueable)]
+pub struct SendInvoice { pub tenant: TenantKey, pub invoice_id: i64 }
+
+#[job]
+impl SendInvoice {
+    fn middleware(&self) -> impl IntoMiddleware { InTenant(self.tenant.clone()) }
+    async fn handle(self) -> laravel::Result<()> { /* tenant DB, cache, files, overrides */ }
+}
+// dispatch: SendInvoice { tenant: TenantKey::current(), invoice_id }.dispatch().await?
+```
+
+- The job **carries its tenant explicitly**, and `InTenant` re-enters that tenant on the worker,
+  with every bootstrapper. A job whose tenant was deleted is deleted, not retried.
+- Use `TenantKey::scoped(..)` or `tenancy::queue::unique_key(..)` for `debounce_id` and lock
+  names, so tenants can't debounce each other's jobs. `WithoutOverlapping::new(&tenant, key, ttl)`
+  is a per-tenant overlap guard.
+
+## Cache
+
+- **The `tenant` store** (`tenancy::cache::tenant()`) namespaces every key as
+  `tenancy:<tenant|central>:v<version>:<key>`.
+- **Flushing** never touches other tenants. `flush()` bumps the namespace's version, and
+  `tenancy::cache::bump_version(Some(&id))` does the same for any tenant from anywhere.
+- **Locks** are per tenant.
+- **Central data:** use `tenancy::cache::central()` for data that belongs to no tenant.
+
+## Files
+
+Add the `Storage` bootstrapper, then use `tenancy::storage::disk()?` inside a tenant. Each tenant
+gets one of these:
+
+- **A local directory:** `<base>/storage/tenants/<id>`.
+- **A shared bucket:** set `TENANCY_S3_DISK`, and the tenant gets `tenants/<id>/` in that disk's
+  bucket. The prefix is applied on every call, and paths containing `..` are refused.
+- **Its own bucket:** `data.tenancy_storage.bucket`. It may not be the shared bucket, the central
+  bucket, or any configured disk's bucket.
+
+`disk()` returns an error outside a tenant scope. It never falls back to the default disk or to the
+previous tenant's.
+
+## Broadcasting and rate limits
+
+```rust
+#[event(broadcast(private = "tenant.{tenant}.orders.{order_id}"))]
+pub struct OrderShipped { pub tenant: String /* tenancy::broadcast::tenant_segment()? */, pub order_id: i64 }
+
+channel.private("tenant.{tenant}.orders.{order}", async |Params((tenant, order)): Params<(String, i64)>, user: Authenticated<User>| {
+    tenancy::broadcast::owns(&tenant) && can_see(&user, order).await
+});
+```
+
+Serve `/broadcasting/auth` behind `InitializeTenancy`. `owns` is false in central context and for
+other tenants, so a forgotten check or a missing tenant denies the subscription.
+
+`tenancy::rate_limit::key("login:{ip}")` gives `tenant:7:login:..`, so tenants don't share rate
+limit buckets.
+
+## Impersonation
+
+**On the central app**, issue a token:
+
+```rust
+let token = impersonation::issue(&tenancy, &tenant.id, &user_id, Grant::default().impersonator(&admin).redirect_to("/")).await?;
+```
+
+Then redirect to the tenant's domain with the token.
+
+**On the tenant**, behind `InitializeTenancy`, redeem it once, log the user in, and save the state:
+
+```rust
+let redeemed = impersonation::redeem(&tenancy, &token).await?;
+auth.login(&user).await?;
+impersonation::enter(&session, &redeemed, previous_user_id);
+// ... later
+let state = impersonation::leave(&session); // log out, sign state.previous_user_id back in
+```
+
+- **Storage:** tokens are 256-bit random values, and only their SHA-256 is stored.
+- **Validity:** a token works once, until it expires (60 s by default), and only on its own tenant.
+- **Session state:** `active` ignores state that was saved for another tenant.
+
+## Syncing resources
+
+```rust
+let users = SyncedTable::new("users", "users", "global_id").columns(["name", "email"]);
+tenancy::sync::push(&tenancy, &users, &json!(id), &tenant_ids).await?; // central → tenants (upsert or delete)
+tenancy::sync::pull(&tenancy, &users, &tenant, &json!(id)).await?;    // tenant → central
+```
+
+## Testing
+
+`tenancy::testing` keeps test databases away from real ones:
+
+- **`configure(config, label)`** names every database `lrt_t<id>_<label>_<pid>x<random>`. It is
+  unique per run and per test, so parallel tests never collide.
+- **`fresh_central`** drops and re-migrates the central database. It refuses unless the database
+  name matches the harness pattern.
+- **`cleanup_leftovers`** drops databases from earlier runs whose process is gone. It matches the
+  exact pattern only.
+- **`with_test_tenant(&tenancy, |tenant| ..)`** provisions a tenant, runs the closure, and tears the
+  tenant down even when the closure panics.
+
+The crate's own integration tests run against a local PostgreSQL when `pg_isready -h 127.0.0.1`
+succeeds. Otherwise they skip. Set `TENANCY_TEST_POSTGRES_URL` to use another server, or
+`TENANCY_TEST_SKIP_POSTGRES=1` to skip.
+
+```shell
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+## Differences from stancl/tenancy
+
+| Topic | stancl/tenancy | This crate |
+| --- | --- | --- |
+| Leaving a tenant | `tenancy()->end()` goes back to **central**, even when nested. | `run` and `central` **restore whatever was current before**: the outer tenant, or central. Nesting, errors, panics and cancellation all restore. |
+| When the tenant becomes current | `tenancy()->initialize()` sets the tenant, then runs the bootstrappers. A failing bootstrapper leaves a half-initialized tenant. | The tenant becomes current **only after every bootstrapper succeeds**. On failure, the finished ones are reverted and nothing runs. |
+| Cache | Tags per tenant, and `Cache::flush()` can flush the whole store. | A `tenant` store **and a separate central store**. Flushing bumps a version, so no tenant can flush another's keys or the shared store. |
+| `tenants:migrate` | Stops at the first failing tenant. | **Continues by default**, reports each failure, prints a summary and exits non-zero. Use `--stop-on-failure` to stop instead. |
+| Broadcasting | Channels are not tenant-aware by default. | Channels are `tenant.<id>.…` and **fail closed**: `owns` is false without a matching tenant. |
+| Queued jobs | Restore the tenant id, while config changed by bootstrappers can leak between jobs on a long-lived worker. | `InTenant` re-runs **every** bootstrapper for the job and reverts them all afterwards, so the database, cache, files, config overrides and log context are restored, then cleaned up. |
+| Purge | `$tenant->delete()` with database-deletion jobs. | A preview, a typed confirmation, shared-bucket refusals, and an ordered, idempotent teardown. |
+| Context storage | A global singleton. | A task-local, so concurrent requests and concurrent tenants on one task never see each other's tenant. |
+
+## Framework limitations
+
+Laravel Rust 0.3 doesn't allow some of what the design asks for. For each, this crate does the
+closest sound thing:
+
+- **Config is immutable at runtime.** Overrides (mail, services, broadcast, timezone, locale) are
+  not written into `laravel::config()`. They are resolved per scope into `Overrides`, read with
+  `tenancy::scoped::<Overrides>()`, and dropped when the scope ends, so they are always reverted.
+  Code that reads the global config directly sees central values.
+- **No connection switching for the framework's own default.** Inside a scope the tenant
+  connection is the default for `laravel::db` calls via `using_connection`. Model code that names a
+  connection explicitly bypasses it.
+- **Queued models are restored before job middleware runs.** Model fields of a job are reloaded
+  from the central database before `InTenant` runs. Carry ids and load models in `handle`. A job
+  without `InTenant` runs in central context.
+- **No programmatic command invocation.** `tenants:run` starts a child process per tenant, with
+  `TENANCY_TENANT` set, instead of calling the command in-process.
+- **The S3 disk has no prefix option.** `TenantDisk` applies the tenant prefix itself. The raw
+  disk (`TenantDisk::raw`) is unprefixed.
+- **Migrations are forward-only.** Rollback needs explicit `down` functions registered with the
+  builder, and refuses when one is missing.
+- **Cache stores have no atomic compare-and-delete.** Releasing a tenant-store lock checks the
+  owner, then deletes, which isn't atomic. The rate limiter needs `compare_and_swap`, which the
+  wrapper doesn't offer, so rate limits use the central store with tenant-namespaced keys.
+- **`Auth` is generic over the application's user model.** Impersonation therefore stops at a
+  redeemed token plus session state, and the application performs `auth.login` and `logout`.
+- **Trusted hosts.** Domain identification trusts the `Host` header the framework reports. Behind
+  a proxy, configure the framework's trusted proxies so the header can't be spoofed.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -161,6 +161,7 @@ async fn storage_and_overrides_follow_the_scope() {
                 disk.put("report.txt", "acme").await.unwrap();
                 let overrides = tenancy::scoped::<Overrides>().unwrap();
                 assert_eq!(overrides.get::<String>("mail.from").as_deref(), Some("acme@example.com"));
+                assert_eq!(tenancy::overrides::<String>("mail.from").as_deref(), Some("acme@example.com"));
                 assert_eq!(overrides.get::<String>("timezone").as_deref(), Some("Africa/Cairo"));
             })
             .await
@@ -171,7 +172,7 @@ async fn storage_and_overrides_follow_the_scope() {
                 let disk = tenancy::storage::disk().unwrap();
                 assert!(!disk.exists("report.txt").await.unwrap(), "never sees another tenant's files");
                 assert!(disk.put("../901/report.txt", "x").await.is_err());
-                assert!(tenancy::scoped::<Overrides>().unwrap().get::<String>("mail.from").is_none());
+                assert!(tenancy::overrides::<String>("mail.from").is_none());
             })
             .await
             .unwrap();

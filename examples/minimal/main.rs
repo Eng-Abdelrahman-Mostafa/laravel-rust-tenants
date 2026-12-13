@@ -75,7 +75,10 @@ impl Setup {
                 continue;
             }
             let tenant = provisioner
-                .provision_with_domains(Tenant::new(0).with("name", name), vec![(host.to_owned(), DomainKind::Frontend, true)])
+                .provision_with_domains(
+                    Tenant::new(0).with("name", name),
+                    vec![(host.to_owned(), DomainKind::Frontend, true)],
+                )
                 .await?;
             tenancy
                 .run(tenant.clone(), async {
@@ -106,7 +109,11 @@ impl CountNotes {
             .select_one()
             .await?
             .expect("count returns a row");
-        console.line(format!("tenant {} has {} notes", tenant.id, row.try_get::<i64>("n")?));
+        console.line(format!(
+            "tenant {} has {} notes",
+            tenant.id,
+            row.try_get::<i64>("n")?
+        ));
         Ok(())
     }
 }

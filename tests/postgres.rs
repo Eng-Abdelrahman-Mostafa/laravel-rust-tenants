@@ -827,3 +827,25 @@ async fn impersonation_state_is_saved_restored_and_tenant_bound() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_test_tenant_provisions_runs_inside_and_tears_down() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("harness", common::default_tenancy).create();
+    common::with_central(&app, "harness", async |tenancy: Tenancy| {
+        let (id, notes) = tenancy::testing::with_test_tenant(&tenancy, |tenant| async move {
+            assert_eq!(tenancy::current_id(), Some(tenant.id.clone()));
+            add_note("inside").await;
+            (tenant.id.clone(), note_bodies().await)
+        })
+        .await
+        .unwrap();
+        assert_eq!(notes, ["inside"]);
+        assert!(tenancy.store().find(&id).await.unwrap().is_none());
+        let name = tenancy::bootstrap::database::database_name(&tenancy, &Tenant::new(id)).unwrap();
+        assert!(!tenancy.admin().database_exists(&name).await.unwrap());
+    })
+    .await;
+}

@@ -54,3 +54,12 @@ pub use id::{IdKind, TenantId};
 pub use model::{Domain, DomainKind, Maintenance, Tenant};
 pub use provider::TenancyServiceProvider;
 pub use tenancy::{Tenancy, TenancyBuilder};
+
+/// The current scope's override of a config key (`"mail.from"`, `"timezone"`), from the
+/// [`ConfigOverrides`](bootstrap::ConfigOverrides) bootstrapper. `None` in central context, when the
+/// tenant doesn't override the key, or when the bootstrapper isn't registered: fall back to the
+/// application config.
+#[must_use]
+pub fn overrides<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
+    scoped::<bootstrap::Overrides>()?.get(key)
+}
