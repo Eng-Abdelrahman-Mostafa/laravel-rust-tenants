@@ -22,19 +22,7 @@ use tenancy::{Tenancy, TenancyConfig, Tenant};
 laravel::db::migrations!(fn hybrid_migrations = "tests/fixtures/hybrid_migrations");
 
 fn psql(sql: &str) {
-    let output = std::process::Command::new("psql")
-        .args([
-            "-h",
-            "127.0.0.1",
-            "-d",
-            "postgres",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-c",
-            sql,
-        ])
-        .output()
-        .expect("psql runs");
+    let output = common::psql(sql).expect("psql runs");
     assert!(
         output.status.success(),
         "{sql}: {}",
@@ -117,10 +105,7 @@ async fn hybrid_places_tenants_promotes_and_purges() {
     struct DropRole(String);
     impl Drop for DropRole {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("psql")
-                .args(["-h", "127.0.0.1", "-d", "postgres", "-c"])
-                .arg(format!(r#"DROP ROLE IF EXISTS "{}""#, self.0))
-                .output();
+            let _ = common::psql(&format!(r#"DROP ROLE IF EXISTS "{}""#, self.0));
         }
     }
     let _drop_role = DropRole(role.clone());

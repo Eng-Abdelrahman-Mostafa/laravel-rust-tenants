@@ -214,16 +214,7 @@ async fn row_level_security_isolates_and_fails_closed() {
     })
     .await;
     // The role owns nothing once the database is gone.
-    let _ = std::process::Command::new("psql")
-        .args([
-            "-h",
-            "127.0.0.1",
-            "-d",
-            "postgres",
-            "-c",
-            &format!(r#"DROP ROLE IF EXISTS "{role}""#),
-        ])
-        .output();
+    let _ = common::psql(&format!(r#"DROP ROLE IF EXISTS "{role}""#));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -306,14 +297,5 @@ async fn transaction_local_rls_sets_the_tenant_only_inside_the_transaction() {
         laravel::db::manager().disconnect("rls_app");
     })
     .await;
-    let _ = std::process::Command::new("psql")
-        .args([
-            "-h",
-            "127.0.0.1",
-            "-d",
-            "postgres",
-            "-c",
-            &format!(r#"DROP ROLE IF EXISTS "{role}""#),
-        ])
-        .output();
+    let _ = common::psql(&format!(r#"DROP ROLE IF EXISTS "{role}""#));
 }

@@ -23,6 +23,17 @@ pub fn server_url() -> String {
     })
 }
 
+/// Run `sql` with `psql` against the server's `postgres` database, using [`server_url`] (and so
+/// its credentials, which CI needs).
+pub fn psql(sql: &str) -> std::io::Result<std::process::Output> {
+    let mut url = url::Url::parse(&server_url()).expect("a valid server URL");
+    url.set_path("/postgres");
+    Command::new("psql")
+        .arg(url.as_str())
+        .args(["-v", "ON_ERROR_STOP=1", "-c", sql])
+        .output()
+}
+
 /// An environment variable, `None` when unset or empty.
 pub fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
