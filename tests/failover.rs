@@ -394,6 +394,9 @@ async fn writes_follow_an_external_promotion() {
         servers.wait("n1 caught up", || {
             servers.try_psql(1, &acme_db, "SELECT count(*) FROM notes").as_deref() == Some("3")
         });
+        app.command("tenants:cluster --strict")
+            .await
+            .assert_successful();
 
         // Someone else fails over: n0 dies and n1 is promoted.
         servers.kill(0);

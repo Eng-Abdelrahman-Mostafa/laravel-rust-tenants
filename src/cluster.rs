@@ -21,13 +21,21 @@
 //! client sessions are ended, so other clients can't write to it either.
 //!
 //! **Rejoin and failback.** A fenced old primary has to be rewound before it can follow the new
-//! one; that needs its data directory, so run `tenants:cluster:rejoin` on its host (it runs
-//! `pg_rewind` and restarts it as a replica). Once it streams and has caught up, it serves reads,
-//! and with `TENANCY_FAILBACK=auto` the package switches the primary back to it (writes pause
-//! while the switch runs); otherwise run `tenants:cluster:switchover`.
+//! one; that needs its data directory, so `tenants:cluster:agent`, running on every database
+//! host, does it there ([`Cluster::tend`], [`Cluster::rejoin`]: `pg_rewind`, or a fresh copy, then
+//! a restart as a replica). Once it streams and has caught up, it serves reads, and with
+//! `TENANCY_FAILBACK=auto` the package switches the primary back to it (writes pause while the
+//! switch runs); otherwise run `tenants:cluster:switchover`.
 //!
-//! Promotion loses whatever the old primary committed and no replica received, unless the
-//! replicas are synchronous (`synchronous_standby_names` on the primary).
+//! **No lost commits.** With `TENANCY_FAILOVER_SYNC` (the default under `auto`) the package keeps
+//! `synchronous_standby_names` on the primary, so a commit returns only once a replica has it.
+//!
+//! **Short outages.** While the primary is failing every process re-checks every
+//! `TENANCY_FAILOVER_RECHECK_INTERVAL`, and tenant scopes wait up to `TENANCY_FAILOVER_WAIT` for
+//! the new primary instead of failing.
+//!
+//! **Server settings.** [`Cluster::setup`] (`tenants:cluster:setup`) turns on what rewinding and
+//! fast detection need; [`Cluster::create_role`] creates a least-privilege failover role.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -1891,8 +1899,8 @@ impl Cluster {
     }
 
     /// Turn on what rewinding and fast failover need on every server that answers
-    /// (`wal_log_hints`, `wal_keep_size` of at least 1 GB, `wal_receiver_timeout` of at most 5 s,
-    /// `hot_standby`), reload, and return each server's settings still waiting for a restart.
+    /// (`wal_log_hints`, `wal_keep_size` of at least 1 GB, `wal_receiver_timeout` and
+    /// `wal_sender_timeout` of at most 5 s, `hot_standby`), reload, and return each server's settings still waiting for a restart.
     /// Needs a superuser as the cluster role.
     pub async fn setup(&self) -> Vec<(String, Result<Vec<String>, String>)> {
         let timeout = self.settings.timeout;
@@ -1910,6 +1918,8 @@ impl Cluster {
                          pg_size_bytes(current_setting('wal_keep_size')) AS keep, \
                          (SELECT setting::int FROM pg_settings WHERE name = 'wal_receiver_timeout') \
                              AS receiver_timeout_ms, \
+                         (SELECT setting::int FROM pg_settings WHERE name = 'wal_sender_timeout') \
+                             AS sender_timeout_ms, \
                          current_setting('hot_standby') = 'on' AS hot_standby",
                     )
                     .select_one()
@@ -1928,6 +1938,12 @@ impl Cluster {
                 let receiver_timeout = row.try_get::<i32>("receiver_timeout_ms").unwrap_or(60_000);
                 if receiver_timeout == 0 || receiver_timeout > 5_000 {
                     statements.push("ALTER SYSTEM SET wal_receiver_timeout = '5s'");
+                }
+                // With synchronous commits, a replica that vanished without closing its connection
+                // holds every commit until this runs out.
+                let sender_timeout = row.try_get::<i32>("sender_timeout_ms").unwrap_or(60_000);
+                if sender_timeout == 0 || sender_timeout > 5_000 {
+                    statements.push("ALTER SYSTEM SET wal_sender_timeout = '5s'");
                 }
                 if !row.try_get::<bool>("hot_standby").unwrap_or(true) {
                     statements.push("ALTER SYSTEM SET hot_standby = on");

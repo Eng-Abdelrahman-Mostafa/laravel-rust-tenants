@@ -8,6 +8,8 @@
 //!   inside [`Tenancy::run`].
 //! - [`run`] and [`central`] switch context for a future and always restore the previous one.
 //! - [`Bootstrapper`]s isolate the database, cache, storage, configuration and logs.
+//! - [`replicas`] spreads reads over healthy read replicas, and [`cluster`] follows, promotes,
+//!   fences and rejoins the PostgreSQL primary (`TENANCY_FAILOVER`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

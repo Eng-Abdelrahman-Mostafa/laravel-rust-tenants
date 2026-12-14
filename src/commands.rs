@@ -833,7 +833,8 @@ fn megabytes(bytes: Option<u64>) -> String {
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:cluster")]
 pub struct ClusterStatus {
-    /// Exit with 1 when there is no primary, or a server is down or fenced.
+    /// Exit with 1 when there is no primary, a server is down or fenced, or a replica isn't
+    /// streaming.
     #[arg(long)]
     strict: bool,
 }
@@ -861,7 +862,13 @@ impl ClusterStatus {
                 match status.role {
                     Role::Primary => primaries += 1,
                     Role::Down | Role::Fenced => trouble += 1,
-                    Role::Replica => {}
+                    // A replica that isn't streaming serves stale reads and can't be promoted
+                    // safely; `hidden` means the role can't see it, not that it's broken.
+                    Role::Replica => {
+                        if !matches!(status.receiver.as_deref(), Some("streaming" | "hidden")) {
+                            trouble += 1;
+                        }
+                    }
                 }
                 [
                     status.server,

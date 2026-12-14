@@ -67,7 +67,7 @@ crates.io.
 | Context | A task-local current tenant. `run` and `central` are re-entrant and restore the outer context when they return, error, panic or are cancelled. A tenant becomes current only after every bootstrapper succeeds, and the finished bootstrappers are rolled back when a later one fails. | Nesting and restore on PostgreSQL, MySQL and SQLite; errors, panics and cancellation in-process |
 | Isolation | Database per tenant (LRU pool registry with a cap), schema per tenant (`search_path`), PostgreSQL row-level security (`set_config` per session or per transaction, plus a policy generator), or hybrid (each tenant shared or dedicated, with promotion from one to the other). | Database per tenant: PostgreSQL, MySQL, SQLite. Schema, RLS and hybrid: PostgreSQL (they are PostgreSQL-only), as a non-superuser role. Hybrid covers mixed placements, migrate, promote with a failure half-way and a resume, and purges in both placements |
 | Read replicas | Per-tenant or default replicas for every isolation mode, health checks with replication lag (PostgreSQL) and hysteresis, failover to the primary, a new pool per healthy set (in-flight queries finish on the old one), sticky reads, health shared and checks coordinated through Redis (or any shared central cache store), `tenants:replicas`. Admin paths always use the primary. | A real PostgreSQL primary and streaming replica (`pg_basebackup`): replica killed, restarted and rejoining after the rise count, replay paused past the lag limit, per-tenant overrides and URL entries; shared health between two monitors through Redis |
-| Primary failover | PostgreSQL. Finds the primary among the configured servers and sends writes there (tenant pools, provisioning, migrations, the central connection); optionally promotes the most up-to-date replica when the primary dies, refuses while a replica still streams from it (a partition) or would lose more than a set amount of WAL, promotes once across processes, re-points the other replicas, fences the old primary, rejoins it (`pg_rewind`, or a fresh copy) and switches back without losing writes. `tenants:cluster`, `tenants:cluster:switchover`, `tenants:cluster:rejoin`. Optional synchronous replication managed for zero loss, requests held through a failover, a host agent that rejoins and restarts servers by itself, and `tenants:cluster:setup` for the server settings and a least-privilege role. | A real primary and two streaming replicas: an outside promotion followed, a partition that must not promote, the primary killed and one replica promoted by two monitors through Redis, the other replica following it, the old primary fenced, rewound, cloned and switched back to |
+| Primary failover | PostgreSQL. Finds the primary among the configured servers and sends writes there (tenant pools, provisioning, migrations, the central connection); optionally promotes the most up-to-date replica when the primary dies, refuses while a replica still streams from it (a partition) or would lose more than a set amount of WAL, promotes once across processes, re-points the other replicas, fences the old primary, rejoins it (`pg_rewind`, or a fresh copy) and switches back without losing writes. `tenants:cluster`, `tenants:cluster:switchover`, `tenants:cluster:rejoin`. Optional synchronous replication managed for zero loss, requests held through a failover, a host agent that rejoins and restarts servers by itself, and `tenants:cluster:setup` for the server settings and a least-privilege role. | A real primary and two streaming replicas: an outside promotion followed, a partition that must not promote, the primary killed and one replica promoted by two monitors through Redis, the other replica following it, the old primary fenced, rewound by its host agent, cloned and switched back to; a request held through the failover; synchronous commits switched on and off with the replica; the setup command and its role; a stopped replica restarted by its agent |
 | Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. | Database per tenant on PostgreSQL, MySQL and SQLite. Config overrides in-process and on a PostgreSQL queue worker. Storage on local disk and S3 (PostgreSQL). Log context: not asserted |
 | Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. | Domain and header over real HTTP (PostgreSQL). Subdomain, path, query, signed state, lookup, chains and caching: unit tests |
 | Middleware | `InitializeTenancy` (JSON 404 by default, maintenance on every tenant route, universal routes), `PreventAccessFromCentralDomains`, `CentralOnly`. | Real Axum requests for central, tenant and unknown hosts (PostgreSQL) |
@@ -107,7 +107,7 @@ or, in `Cargo.toml`, with the features you need:
 
 ```toml
 [dependencies]
-laravel-rust-tenants = { version = "0.2", features = ["postgres"] }
+laravel-rust-tenants = { version = "0.3", features = ["postgres"] }
 ```
 
 The crate needs `laravel-rust` 0.3 and Rust 1.99 or later.
@@ -185,7 +185,7 @@ A complete runnable application lives in [`examples/minimal`](examples/minimal/m
 | `TENANCY_CLUSTER_USERNAME` / `TENANCY_CLUSTER_PASSWORD` | `replicas.failover.username` / `password` | the template's | The role that checks, promotes, fences and rewinds. |
 | `TENANCY_FAILOVER_CONNECTIONS` | `replicas.failover.connections` | none | More connections to point at the new primary, besides the central and template ones. |
 | `TENANCY_FAILOVER_TIMEOUT` | `replicas.failover.timeout` | `30` | Seconds a promotion or switchover waits for replay and promotion. |
-| `TENANCY_FAILOVER_SYNC` | `replicas.failover.sync` | `off` | `on` keeps commits waiting for a replica while one streams (no loss on promotion); `strict` always. |
+| `TENANCY_FAILOVER_SYNC` | `replicas.failover.sync` | `on` under `auto`, else `off` | `on` keeps commits waiting for a replica while one streams (no loss on promotion); `strict` always; `off` leaves `synchronous_standby_names` alone. |
 | `TENANCY_FAILOVER_RECHECK_INTERVAL` | `replicas.failover.recheck_interval` | `1` | Seconds between checks while the primary is failing. |
 | `TENANCY_FAILOVER_WAIT` | `replicas.failover.wait` | `10` | Seconds a tenant scope waits for a primary while the primary is down (`0`: don't wait). |
 | `TENANCY_CACHE_INNER_STORE` | `cache.inner_store` | the default store | The store that the `tenant` store wraps. |
@@ -405,7 +405,7 @@ TENANCY_CLUSTER_PASSWORD=...
   it takes. With `TENANCY_FAILBACK=auto` it runs by itself once the preferred server has been a
   caught-up replica for `TENANCY_REPLICA_RISE` checks. The server it moves away from is fenced
   until it is rejoined.
-- **No lost commits:** `TENANCY_FAILOVER_SYNC=on` keeps `synchronous_standby_names = 'ANY 1 (*)'`
+- **No lost commits:** `TENANCY_FAILOVER_SYNC=on` (the default under `auto`) keeps `synchronous_standby_names = 'ANY 1 (*)'`
   on the primary while a replica streams, so every commit is on a replica before it returns and
   a promotion loses nothing. With no replica streaming it is cleared, so writes carry on (and
   the next promotion could lose what was written alone); `strict` never clears it (no loss ever,
@@ -419,6 +419,36 @@ TENANCY_CLUSTER_PASSWORD=...
 - `tenants:cluster [--strict]` shows each server's role, timeline, WAL position and replication
   state, and the last change.
 
+### Recommended setup
+
+For the highest availability with no lost commits: one preferred primary, at least two streaming
+replicas (so one can be lost while commits still wait for the other), Redis shared by every app
+process, and the agent on every database host.
+
+```sh
+# The app (every process)
+DATABASE_URL=postgres://app:secret@db-1:5432/app
+TENANCY_READ_HOSTS=db-2:5432,db-3:5432
+TENANCY_FAILOVER=auto                 # promote by itself; also turns on TENANCY_FAILOVER_SYNC=on
+TENANCY_FAILBACK=auto                 # move back to db-1 once it has caught up
+TENANCY_CENTRAL_CACHE_STORE=redis     # one promotion across all processes
+TENANCY_CLUSTER_USERNAME=failover     # created by tenants:cluster:setup below
+TENANCY_CLUSTER_PASSWORD=...
+TENANCY_REPLICA_MAX_LAG=10            # stop reading from a replica 10 s behind
+# The rest are already the best defaults: checks every 5 s, every 1 s while the primary is
+# failing, promotion after 3 failed checks, requests wait up to 10 s for the new primary,
+# fencing on, replicas re-pointed.
+```
+
+1. Set up streaming replication (`pg_basebackup -R` on each replica, a `replication` line in
+   every server's `pg_hba.conf` for the failover role, since any server can become the primary).
+2. Once, as a superuser: `tenants:cluster:setup --create-role failover --role-password ...`.
+   Restart what it lists (replicas any time; the primary through a switchover).
+3. On each database host, run as the `postgres` user under your service manager:
+   `tenants:cluster:agent --server db-1:5432 --data-dir /var/lib/postgresql/17/main`.
+4. Watch `tenants:cluster --strict` in your monitoring: it exits non-zero when a server is down,
+   fenced or not replicating.
+
 What the database side needs:
 
 - Streaming (physical) replicas. Setting them up (`pg_basebackup -R`, `pg_hba.conf` replication
@@ -426,13 +456,14 @@ What the database side needs:
 - The rest, once, with a superuser as the cluster role: `tenants:cluster:setup` turns on
   `wal_log_hints` (so an old primary can be rewound), a `wal_keep_size` of 1 GB (so the rewind
   finds its WAL instead of copying everything), a `wal_receiver_timeout` of 5 s (so a vanished
-  primary host is noticed quickly) and `hot_standby` on every server, and lists what needs a
+  primary host is noticed quickly), a `wal_sender_timeout` of 5 s (so a vanished replica doesn't
+  hold synchronous commits for a minute) and `hot_standby` on every server, and lists what needs a
   restart (the agent restarts replicas; restart the primary in a quiet moment, or switch over,
   restart it and switch back). `--create-role failover --role-password …` also creates a role
   with exactly what failover needs (`REPLICATION`, `pg_read_all_stats`, `pg_signal_backend`,
   `pg_promote`, `pg_reload_conf`, `ALTER SYSTEM` on the settings it changes and the `pg_rewind`
   file functions) to use as `TENANCY_CLUSTER_USERNAME` instead of the superuser.
-- Without `TENANCY_FAILOVER_SYNC`, **promotion can lose the last commits** the old primary made
+- With `TENANCY_FAILOVER_SYNC=off`, **promotion can lose the last commits** the old primary made
   and no replica received; `TENANCY_FAILOVER_MAX_DATA_LOSS` bounds how many.
 
 `auto` without a shared store refuses to promote (two processes could promote two different
@@ -542,7 +573,7 @@ tenancy::purge::purge(&tenancy, &plan, typed_by_operator).await?;
 | `tenants:purge --tenant=ID [--dry-run] [--confirm=ID]` | Shows the plan, asks for confirmation, then purges. |
 | `tenants:promote --tenant=ID [--settle=SECONDS]` | `hybrid` only: moves a shared tenant into its own database. Run it again to resume. |
 | `tenants:replicas [--cached] [--strict]` | Checks the read replicas and lists their health. See [Read replicas](#read-replicas). |
-| `tenants:cluster [--strict]` | Checks every server and shows the primary, each server's role and the last failover. See [Primary failover](#primary-failover). |
+| `tenants:cluster [--strict]` | Checks every server and shows the primary, each server's role and the last failover. `--strict` exits 1 when there is no primary, a server is down or fenced, or a replica isn't streaming. See [Primary failover](#primary-failover). |
 | `tenants:cluster:switchover [SERVER]` | Moves the primary to a replica (default: the preferred primary) without losing writes. |
 | `tenants:cluster:rejoin --data-dir DIR [--bindir DIR] [--source SERVER] [--method auto\|rewind\|clone]` | On a fenced old primary's host: rewinds (or re-copies) it and starts it as a replica. |
 | `tenants:cluster:agent --server HOST:PORT --data-dir DIR [--bindir DIR] [--interval S] [--once]` | Runs on each database host: rejoins its server when fenced, starts it when stopped, restarts a replica whose settings wait for a restart. |

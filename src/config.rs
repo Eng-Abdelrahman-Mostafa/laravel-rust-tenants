@@ -298,7 +298,9 @@ pub struct FailoverSettings {
     /// How long a promotion or switchover waits for replay to catch up and for the promotion
     /// itself (`TENANCY_FAILOVER_TIMEOUT`, seconds, default 30).
     pub timeout: Duration,
-    /// `TENANCY_FAILOVER_SYNC`: `off` (default), `on` or `strict`.
+    /// `TENANCY_FAILOVER_SYNC`: `off`, `on` or `strict`. From the environment it defaults to `on`
+    /// under `TENANCY_FAILOVER=auto` (the package's own promotions then lose nothing) and `off`
+    /// otherwise (with `follow`, whatever promotes also owns `synchronous_standby_names`).
     pub sync: SyncMode,
     /// How often to check while the primary is failing (`TENANCY_FAILOVER_RECHECK_INTERVAL`,
     /// seconds, default 1), so a failover takes about `after` × this.
@@ -542,13 +544,15 @@ fn failover_from_env(failover: &mut FailoverSettings, env: &Env) {
     if let Some(timeout) = seconds(env, "TENANCY_FAILOVER_TIMEOUT") {
         failover.timeout = timeout.max(Duration::from_secs(1));
     }
-    if let Some(sync) = env.get::<String>("TENANCY_FAILOVER_SYNC") {
-        failover.sync = match sync.trim().to_ascii_lowercase().as_str() {
+    failover.sync = match env.get::<String>("TENANCY_FAILOVER_SYNC") {
+        Some(sync) => match sync.trim().to_ascii_lowercase().as_str() {
             "on" | "true" | "1" | "yes" => SyncMode::On,
             "strict" => SyncMode::Strict,
             _ => SyncMode::Off,
-        };
-    }
+        },
+        None if failover.mode == FailoverMode::Auto => SyncMode::On,
+        None => failover.sync,
+    };
     if let Some(recheck) = seconds(env, "TENANCY_FAILOVER_RECHECK_INTERVAL") {
         failover.recheck_interval = recheck.max(Duration::from_millis(100));
     }
@@ -581,4 +585,52 @@ fn split_list(value: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failover(vars: &[(&str, &str)]) -> FailoverSettings {
+        TenancyConfig::from_env(&Env::from_iter(vars.iter().copied()))
+            .replicas
+            .failover
+    }
+
+    #[test]
+    fn synchronous_commits_default_on_only_when_the_package_promotes() {
+        assert_eq!(failover(&[]).sync, SyncMode::Off);
+        assert_eq!(
+            failover(&[("TENANCY_FAILOVER", "follow")]).sync,
+            SyncMode::Off
+        );
+        assert_eq!(failover(&[("TENANCY_FAILOVER", "auto")]).sync, SyncMode::On);
+        assert_eq!(
+            failover(&[
+                ("TENANCY_FAILOVER", "auto"),
+                ("TENANCY_FAILOVER_SYNC", "off")
+            ])
+            .sync,
+            SyncMode::Off
+        );
+        assert_eq!(
+            failover(&[
+                ("TENANCY_FAILOVER", "follow"),
+                ("TENANCY_FAILOVER_SYNC", "strict")
+            ])
+            .sync,
+            SyncMode::Strict
+        );
+    }
+
+    #[test]
+    fn failover_timings_parse_fractions() {
+        let settings = failover(&[
+            ("TENANCY_FAILOVER_RECHECK_INTERVAL", "0.5"),
+            ("TENANCY_FAILOVER_WAIT", "0"),
+        ]);
+        assert_eq!(settings.recheck_interval, Duration::from_millis(500));
+        assert!(settings.wait.is_zero());
+        assert_eq!(failover(&[]).wait, Duration::from_secs(10));
+    }
 }

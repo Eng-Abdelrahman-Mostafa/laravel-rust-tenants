@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Added
 
 - Primary failover for PostgreSQL (`TENANCY_FAILOVER`):
@@ -29,6 +31,12 @@ All notable changes to this project are documented here. The format follows
     stopped server in its proper role and restarts replicas whose settings need it;
   - `tenants:cluster:setup` applies the server settings failover needs and can create a
     least-privilege failover role.
+
+### Changed
+
+- `TENANCY_FAILOVER_SYNC` defaults to `on` when `TENANCY_FAILOVER=auto` and it isn't set; set it
+  to `off` to keep asynchronous commits.
+- `tenants:cluster --strict` also fails when a replica isn't streaming.
 
 ### Fixed
 
