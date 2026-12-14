@@ -333,7 +333,10 @@ async fn writes_follow_an_external_promotion() {
     let app = app(
         &servers,
         "follow",
-        vec![("TENANCY_FAILOVER", "follow".to_owned())],
+        vec![
+            ("TENANCY_FAILOVER", "follow".to_owned()),
+            ("TENANCY_FAILOVER_SYNC", "on".to_owned()),
+        ],
     )
     .create();
     common::with_central(&app, "follow", async |tenancy: Tenancy| {
@@ -347,6 +350,50 @@ async fn writes_follow_an_external_promotion() {
             Some(n0.as_str())
         );
         assert_eq!(role(&tenancy, &n1), Role::Replica);
+
+        // Setup turns on what failover needs and creates a failover role with just its rights.
+        app.command("tenants:cluster:setup --create-role lrt_failover --role-password pw")
+            .await
+            .assert_successful()
+            .assert_output_contains("Role lrt_failover is ready");
+        assert_eq!(servers.psql(1, "postgres", "SHOW wal_receiver_timeout"), "5s");
+        assert_eq!(
+            servers.psql(
+                0,
+                "postgres",
+                "SELECT rolreplication AND has_function_privilege('lrt_failover', \
+                 'pg_promote(boolean, integer)', 'execute') FROM pg_roles WHERE rolname = 'lrt_failover'"
+            ),
+            "t"
+        );
+
+        // Synchronous: commits wait for the replica while it streams, and stop waiting (rather
+        // than hang) once it is gone.
+        tenancy.replicas().check().await;
+        assert_eq!(
+            servers.psql(0, "postgres", "SHOW synchronous_standby_names"),
+            "ANY 1 (*)"
+        );
+        tenancy.run(acme.clone(), add_note("synchronous")).await.unwrap();
+        assert_eq!(
+            servers.psql(1, &acme_db, "SELECT count(*) FROM notes"),
+            "2",
+            "the commit waited for the replica"
+        );
+        servers.kill(1);
+        tenancy.replicas().check().await;
+        assert_eq!(servers.psql(0, "postgres", "SHOW synchronous_standby_names"), "");
+        tenancy.run(acme.clone(), add_note("alone")).await.unwrap();
+        servers.start(1);
+        servers.wait("n1 streams again", || servers.streaming(1));
+        tenancy.replicas().check().await;
+        assert_eq!(
+            servers.psql(0, "postgres", "SHOW synchronous_standby_names"),
+            "ANY 1 (*)"
+        );
+        servers.wait("n1 caught up", || {
+            servers.try_psql(1, &acme_db, "SELECT count(*) FROM notes").as_deref() == Some("3")
+        });
 
         // Someone else fails over: n0 dies and n1 is promoted.
         servers.kill(0);
@@ -370,7 +417,7 @@ async fn writes_follow_an_external_promotion() {
             pool.contains("_p"),
             "pools are named after the primary: {pool}"
         );
-        assert_eq!(servers.psql(1, &acme_db, "SELECT count(*) FROM notes"), "2");
+        assert_eq!(servers.psql(1, &acme_db, "SELECT count(*) FROM notes"), "4");
         assert!(
             tenancy.store().find(&acme.id).await.unwrap().is_some(),
             "the central connection moved"
@@ -385,7 +432,7 @@ async fn writes_follow_an_external_promotion() {
             "on"
         );
         tenancy.run(acme.clone(), add_note("third")).await.unwrap();
-        assert_eq!(servers.psql(1, &acme_db, "SELECT count(*) FROM notes"), "3");
+        assert_eq!(servers.psql(1, &acme_db, "SELECT count(*) FROM notes"), "5");
 
         app.command("tenants:cluster")
             .await
@@ -411,7 +458,7 @@ async fn writes_follow_an_external_promotion() {
             servers
                 .try_psql(0, &acme_db, "SELECT count(*) FROM notes")
                 .as_deref()
-                == Some("3")
+                == Some("5")
         });
         assert_eq!(
             servers.try_psql(0, "postgres", "SHOW port").as_deref(),
@@ -443,6 +490,8 @@ async fn automatic_failover_rejoin_and_switch_back() {
         vec![
             ("TENANCY_FAILOVER", "auto".to_owned()),
             ("TENANCY_FAILOVER_AFTER", "2".to_owned()),
+            ("TENANCY_FAILOVER_WAIT", "30".to_owned()),
+            ("TENANCY_FAILOVER_RECHECK_INTERVAL", "0.2".to_owned()),
             ("REDIS_URL", redis),
             ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
         ],
@@ -480,6 +529,14 @@ async fn automatic_failover_rejoin_and_switch_back() {
         first.replicas().cluster().configure(&first);
         second.replicas().cluster().configure(&second);
         servers.kill(0);
+        // A request that starts now waits for the new primary instead of failing.
+        tenancy.replicas().check().await;
+        assert!(tenancy.replicas().cluster().is_failing());
+        let held = laravel::task::spawn({
+            let tenancy = tenancy.clone();
+            let acme = acme.clone();
+            async move { tenancy.run(acme, add_note("during")).await }
+        });
         let deadline = Instant::now() + Duration::from_secs(60);
         let promoted = loop {
             tokio::join!(first.replicas().check(), second.replicas().check());
@@ -497,6 +554,9 @@ async fn automatic_failover_rejoin_and_switch_back() {
             .count();
         assert_eq!(out_of_recovery, 1, "exactly one replica was promoted");
         let (new, other) = if promoted == n1 { (1, 2) } else { (2, 1) };
+        held.await
+            .unwrap()
+            .expect("the held request ran on the new primary");
 
         // This process learns it from the shared state; writes and the central connection move.
         tenancy.replicas().check().await;
@@ -507,7 +567,7 @@ async fn automatic_failover_rejoin_and_switch_back() {
         tenancy.run(acme.clone(), add_note("second")).await.unwrap();
         assert_eq!(
             servers.psql(new, &acme_db, "SELECT count(*) FROM notes"),
-            "2"
+            "3"
         );
         assert!(tenancy.store().find(&acme.id).await.unwrap().is_some());
 
@@ -517,7 +577,7 @@ async fn automatic_failover_rejoin_and_switch_back() {
                 && servers
                     .try_psql(other, &acme_db, "SELECT count(*) FROM notes")
                     .as_deref()
-                    == Some("2")
+                    == Some("3")
         });
 
         // The old primary comes back: fenced.
@@ -529,16 +589,20 @@ async fn automatic_failover_rejoin_and_switch_back() {
             "on"
         );
 
-        // Rejoin it as a replica of the new primary.
-        app.command(&format!(
-            "tenants:cluster:rejoin --data-dir {} --bindir {}",
-            servers.data(0).display(),
-            servers.bindir.display()
-        ))
-        .await
-        .assert_successful()
-        .assert_output_contains("Rewinding")
-        .assert_output_missing("pg_basebackup");
+        // The agent on its host rejoins it as a replica of the new primary, by itself.
+        let agent = |node: usize| {
+            format!(
+                "tenants:cluster:agent --once --server {} --data-dir {} --bindir {}",
+                servers.address(node),
+                servers.data(node).display(),
+                servers.bindir.display()
+            )
+        };
+        app.command(&agent(0))
+            .await
+            .assert_successful()
+            .assert_output_contains("Rewinding")
+            .assert_output_missing("pg_basebackup");
         servers.wait("the old primary streams again", || {
             servers.in_recovery(0) && servers.streaming(0)
         });
@@ -546,10 +610,14 @@ async fn automatic_failover_rejoin_and_switch_back() {
             servers
                 .try_psql(0, &acme_db, "SELECT count(*) FROM notes")
                 .as_deref()
-                == Some("2")
+                == Some("3")
         });
         tenancy.replicas().check().await;
         assert_eq!(role(&tenancy, &n0), Role::Replica);
+        app.command(&agent(0))
+            .await
+            .assert_successful()
+            .assert_output_missing("Rejoined");
         assert_eq!(
             servers.psql(0, "postgres", "SHOW default_transaction_read_only"),
             "off"
@@ -563,7 +631,7 @@ async fn automatic_failover_rejoin_and_switch_back() {
         assert_eq!(tenancy.replicas().cluster().primary(), Some(n0.clone()));
         assert!(!servers.in_recovery(0));
         tenancy.run(acme.clone(), add_note("third")).await.unwrap();
-        assert_eq!(servers.psql(0, &acme_db, "SELECT count(*) FROM notes"), "3");
+        assert_eq!(servers.psql(0, &acme_db, "SELECT count(*) FROM notes"), "4");
         assert_eq!(
             role(&tenancy, &promoted),
             Role::Fenced,
@@ -575,9 +643,18 @@ async fn automatic_failover_rejoin_and_switch_back() {
                 servers
                     .try_psql(other, &acme_db, "SELECT count(*) FROM notes")
                     .as_deref()
-                    == Some("3")
+                    == Some("4")
             },
         );
+
+        // A replica that stopped is started again by its agent.
+        servers.kill(other);
+        tenancy.replicas().check().await;
+        app.command(&agent(other))
+            .await
+            .assert_successful()
+            .assert_output_contains("Started the replica");
+        servers.wait("the restarted replica streams", || servers.streaming(other));
         app.command("tenants:cluster")
             .await
             .assert_successful()

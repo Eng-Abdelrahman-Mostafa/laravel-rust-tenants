@@ -34,6 +34,8 @@ pub fn register(app: &mut Registrar) {
     commands.add::<ClusterStatus>();
     commands.add::<ClusterSwitchover>();
     commands.add::<ClusterRejoin>();
+    commands.add::<ClusterAgent>();
+    commands.add::<ClusterSetup>();
 }
 
 /// Under hybrid isolation, migrate (or roll back) the shared database once, then keep only the
@@ -947,11 +949,43 @@ impl ClusterSwitchover {
     }
 }
 
+/// How `tenants:cluster:rejoin` brings the old primary back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RejoinMethod {
+    /// `pg_rewind`, falling back to a fresh copy.
+    Auto,
+    /// `pg_rewind` only.
+    Rewind,
+    /// A fresh copy (`pg_basebackup`) only.
+    Clone,
+}
+
+impl From<RejoinMethod> for crate::cluster::Rejoin {
+    fn from(method: RejoinMethod) -> Self {
+        match method {
+            RejoinMethod::Auto => Self::Auto,
+            RejoinMethod::Rewind => Self::Rewind,
+            RejoinMethod::Clone => Self::Clone,
+        }
+    }
+}
+
+/// The elected primary, after a check, if one answers.
+async fn answering_primary(tenancy: &Tenancy) -> Option<String> {
+    tenancy.replicas().check().await;
+    tenancy
+        .replicas()
+        .cluster()
+        .statuses()
+        .into_iter()
+        .find(|status| status.role == crate::cluster::Role::Primary)
+        .map(|status| status.server)
+}
+
 /// Run on a fenced old primary's host: stop it, rewind it onto the current primary's timeline
 /// with `pg_rewind` (or, when the WAL that needs is gone, replace it with a fresh copy from
 /// `pg_basebackup`), and start it as a replica of the current primary. Its `postgresql.conf`,
-/// `pg_hba.conf` and `pg_ident.conf` are kept. Rewinding needs `wal_log_hints = on` (or data
-/// checksums); the cluster role needs replication rights.
+/// `pg_hba.conf` and `pg_ident.conf` are kept. `tenants:cluster:agent` does this by itself.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:cluster:rejoin")]
 pub struct ClusterRejoin {
@@ -964,7 +998,7 @@ pub struct ClusterRejoin {
     /// The primary to follow, as `host:port` (default: the elected primary).
     #[arg(long)]
     source: Option<String>,
-    /// The server log file (default: `rejoin.log` next to the data directory).
+    /// The server log file (default: `<data-dir>-rejoin.log` next to the data directory).
     #[arg(long)]
     log: Option<std::path::PathBuf>,
     /// `auto` (default) rewinds with `pg_rewind` and takes a fresh copy with `pg_basebackup`
@@ -973,184 +1007,187 @@ pub struct ClusterRejoin {
     method: RejoinMethod,
 }
 
-/// How `tenants:cluster:rejoin` brings the old primary back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum RejoinMethod {
-    /// `pg_rewind`, falling back to a fresh copy.
-    Auto,
-    /// `pg_rewind` only.
-    Rewind,
-    /// A fresh copy (`pg_basebackup`) only.
-    Clone,
-}
-
 #[laravel::console::command]
 impl ClusterRejoin {
     async fn handle(self, console: &mut Console) -> Result<u8> {
-        use std::process::Command;
-
         let tenancy = tenancy().await?;
-        let monitor = tenancy.replicas();
-        let cluster = monitor.cluster();
+        let cluster = tenancy.replicas().cluster();
         cluster.configure(&tenancy);
         let source = match self.source {
             Some(source) => crate::cluster::normalize(&source, 5432),
-            None => {
-                monitor.check().await;
-                match cluster
-                    .statuses()
-                    .into_iter()
-                    .find(|status| status.role == crate::cluster::Role::Primary)
-                {
-                    Some(status) => status.server,
-                    None => {
-                        console.error("No primary answered; pass --source.");
-                        return Ok(1);
-                    }
+            None => match answering_primary(&tenancy).await {
+                Some(primary) => primary,
+                None => {
+                    console.error("No primary answered; pass --source.");
+                    return Ok(1);
                 }
-            }
+            },
         };
-        let (conninfo, password) = match cluster.conninfo(&source) {
-            Ok(found) => found,
+        let local = crate::cluster::LocalServer {
+            data_dir: self.data_dir,
+            bindir: self.bindir,
+            log: self.log,
+        };
+        match cluster.rejoin(&local, &source, self.method.into()) {
+            Ok(steps) => {
+                for step in steps {
+                    console.line(step);
+                }
+                console.line(format!(
+                    "Rejoined as a replica of {source}. It serves reads once it streams and has caught up."
+                ));
+                Ok(0)
+            }
             Err(error) => {
                 console.error(error);
-                return Ok(1);
-            }
-        };
-        let bin = |name: &str| match &self.bindir {
-            Some(dir) => dir.join(name),
-            None => std::path::PathBuf::from(name),
-        };
-        let data = &self.data_dir;
-        let log = self.log.clone().unwrap_or_else(|| {
-            data.parent().unwrap_or(data.as_path()).join(format!(
-                "{}-rejoin.log",
-                data.file_name()
-                    .map_or("postgres".into(), |n| n.to_string_lossy())
-            ))
-        });
-        let text = |out: &std::process::Output| {
-            format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            )
-        };
-
-        // Stop it (it may be running fenced, or already down).
-        let status = Command::new(bin("pg_ctl"))
-            .arg("-D")
-            .arg(data)
-            .arg("status")
-            .output()?;
-        if status.status.success() {
-            console.line("Stopping the old primary");
-            let out = Command::new(bin("pg_ctl"))
-                .arg("-D")
-                .arg(data)
-                .args(["-m", "fast", "-w", "-t", "120", "stop"])
-                .output()?;
-            if !out.status.success() {
-                console.error(format!("pg_ctl stop failed: {}", text(&out)));
-                return Ok(1);
+                Ok(1)
             }
         }
+    }
+}
 
-        // pg_rewind and pg_basebackup copy the source's configuration files; keep this server's.
-        let kept: Vec<(&str, Vec<u8>)> = ["postgresql.conf", "pg_hba.conf", "pg_ident.conf"]
-            .iter()
-            .filter_map(|file| {
-                std::fs::read(data.join(file))
-                    .ok()
-                    .map(|bytes| (*file, bytes))
-            })
-            .collect();
-        let restore = |dir: &std::path::Path| -> std::io::Result<()> {
-            for (file, bytes) in &kept {
-                std::fs::write(dir.join(file), bytes)?;
-            }
-            Ok(())
-        };
+/// Keep this host's PostgreSQL server in the cluster, unattended. Run it on every database host
+/// (as a service, with the app's environment). Every interval it checks the cluster and:
+///
+/// - rejoins this server as a replica when it is a fenced old primary (`pg_rewind`, or a fresh
+///   copy when the WAL is gone);
+/// - starts it when it is stopped: as a replica if it was one, as the primary if it is still the
+///   elected primary and no other primary answers, or rejoined when another server took over;
+/// - restarts it when it is a replica with settings waiting for a restart.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:cluster:agent")]
+pub struct ClusterAgent {
+    /// This server, as `host:port`, as the cluster lists it.
+    #[arg(long)]
+    server: String,
+    /// Its data directory.
+    #[arg(long)]
+    data_dir: std::path::PathBuf,
+    /// Where `pg_ctl`, `pg_rewind` and `pg_basebackup` are (default: `PATH`).
+    #[arg(long)]
+    bindir: Option<std::path::PathBuf>,
+    /// The server log file used when it is started (default: next to the data directory).
+    #[arg(long)]
+    log: Option<std::path::PathBuf>,
+    /// Seconds between passes.
+    #[arg(long, default_value_t = 5.0)]
+    interval: f64,
+    /// Run one pass and exit.
+    #[arg(long)]
+    once: bool,
+}
 
-        let mut rewound = false;
-        if self.method != RejoinMethod::Clone {
-            console.line(format!("Rewinding onto {source}"));
-            let mut rewind = Command::new(bin("pg_rewind"));
-            rewind
-                .arg("--target-pgdata")
-                .arg(data)
-                .arg(format!("--source-server={conninfo}"))
-                .arg("--write-recovery-conf");
-            if let Some(password) = &password {
-                rewind.env("PGPASSWORD", password);
-            }
-            let out = rewind.output()?;
-            restore(data)?;
-            if out.status.success() {
-                rewound = true;
-            } else if self.method == RejoinMethod::Rewind {
-                console.error(format!("pg_rewind failed: {}", text(&out)));
-                return Ok(1);
-            } else {
-                console.warn(format!(
-                    "pg_rewind failed, so taking a fresh copy instead (keep more WAL with wal_keep_size to rewind next time): {}",
-                    text(&out).trim()
-                ));
-            }
-        }
-        if !rewound {
-            // A fresh copy: move the old data aside, copy the primary, restore the config files.
-            let aside = data.with_file_name(format!(
-                "{}.rejoin-old",
-                data.file_name()
-                    .map_or("data".into(), |n| n.to_string_lossy())
+#[laravel::console::command]
+impl ClusterAgent {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let cluster = tenancy.replicas().cluster();
+        cluster.configure(&tenancy);
+        let server = crate::cluster::normalize(&self.server, 5432);
+        if !cluster.is_member(&server) {
+            console.error(format!(
+                "{server} isn't one of the cluster's servers ({}).",
+                cluster.members().join(", ")
             ));
-            let _ = std::fs::remove_dir_all(&aside);
-            std::fs::rename(data, &aside)?;
-            console.line(format!("Copying {source} with pg_basebackup"));
-            let mut backup = Command::new(bin("pg_basebackup"));
-            backup
-                .arg(format!("--dbname={conninfo}"))
-                .arg("-D")
-                .arg(data)
-                .args(["-R", "-X", "stream", "--checkpoint=fast"]);
-            if let Some(password) = &password {
-                backup.env("PGPASSWORD", password);
-            }
-            let out = backup.output()?;
-            if !out.status.success() {
-                let _ = std::fs::remove_dir_all(data);
-                std::fs::rename(&aside, data)?;
-                console.error(format!(
-                    "pg_basebackup failed, the old data is back in place: {}",
-                    text(&out)
-                ));
-                return Ok(1);
-            }
-            restore(data)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))?;
-            }
-            std::fs::remove_dir_all(&aside)?;
-        }
-
-        console.line("Starting it as a replica");
-        let out = Command::new(bin("pg_ctl"))
-            .arg("-D")
-            .arg(data)
-            .arg("-l")
-            .arg(&log)
-            .args(["-w", "-t", "120", "start"])
-            .output()?;
-        if !out.status.success() {
-            console.error(format!("pg_ctl start failed: {}", text(&out)));
             return Ok(1);
         }
-        console.info(format!(
-            "Rejoined as a replica of {source}. It serves reads once it streams and has caught up."
-        ));
-        Ok(0)
+        let local = crate::cluster::LocalServer {
+            data_dir: self.data_dir,
+            bindir: self.bindir,
+            log: self.log,
+        };
+        let interval = std::time::Duration::from_secs_f64(self.interval.max(0.5));
+        let mut failed = false;
+        loop {
+            tenancy.replicas().check().await;
+            match cluster.tend(&local, &server) {
+                Ok(Some(done)) => console.line(done),
+                Ok(None) => {}
+                Err(error) => {
+                    failed = true;
+                    console.error(error);
+                }
+            }
+            if self.once {
+                return Ok(u8::from(failed));
+            }
+            failed = false;
+            tokio::time::sleep(interval).await;
+        }
+    }
+}
+
+/// Prepare every server for failover, once, with a superuser as the cluster role: turn on what
+/// rewinding and fast failover need, and optionally create a dedicated failover role. Lists the
+/// settings that only take effect after a restart.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:cluster:setup")]
+pub struct ClusterSetup {
+    /// Create (or update) this login role with exactly the rights failover needs.
+    #[arg(long)]
+    create_role: Option<String>,
+    /// Its password (or set `TENANCY_SETUP_ROLE_PASSWORD`).
+    #[arg(long)]
+    role_password: Option<String>,
+}
+
+#[laravel::console::command]
+impl ClusterSetup {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let cluster = tenancy.replicas().cluster();
+        cluster.configure(&tenancy);
+        if cluster.members().is_empty() {
+            console.error("There is no cluster: the template connection isn't PostgreSQL on TCP.");
+            return Ok(1);
+        }
+        let report = cluster.setup().await;
+        let mut failed = false;
+        let rows: Vec<[String; 3]> = report
+            .into_iter()
+            .map(|(server, outcome)| match outcome {
+                Ok(pending) => [
+                    server,
+                    "done".to_owned(),
+                    if pending.is_empty() {
+                        String::new()
+                    } else {
+                        format!("restart to apply: {}", pending.join(", "))
+                    },
+                ],
+                Err(error) => {
+                    failed = true;
+                    [server, "failed".to_owned(), error]
+                }
+            })
+            .collect();
+        console.table(["Server", "Settings", "Note"], rows);
+        if let Some(role) = &self.create_role {
+            let password = self
+                .role_password
+                .clone()
+                .or_else(|| std::env::var("TENANCY_SETUP_ROLE_PASSWORD").ok())
+                .filter(|password| !password.is_empty());
+            let Some(password) = &password else {
+                console
+                    .error("--create-role needs --role-password (or TENANCY_SETUP_ROLE_PASSWORD).");
+                return Ok(1);
+            };
+            match cluster.create_role(role, password).await {
+                Ok(()) => console.line(format!(
+                    "Role {role} is ready. Allow it replication connections in pg_hba.conf on every server, \
+                     then set TENANCY_CLUSTER_USERNAME={role} and TENANCY_CLUSTER_PASSWORD."
+                )),
+                Err(error) => {
+                    failed = true;
+                    console.error(error);
+                }
+            }
+        }
+        console.line(
+            "Replicas with settings waiting for a restart are restarted by tenants:cluster:agent; \
+             restart the primary in a quiet moment (or switch over, restart, and switch back).",
+        );
+        Ok(u8::from(failed))
     }
 }

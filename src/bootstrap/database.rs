@@ -371,6 +371,7 @@ impl Bootstrapper for DatabasePerTenant {
 
     async fn bootstrap(&self, tenant: &Tenant, scope: &mut Scope) -> Result<()> {
         let tenancy = scope.tenancy().clone();
+        crate::replicas::wait_for_primary(&tenancy).await;
         let config = database_connection_config(&tenancy, tenant, self.template.as_deref())?;
         let database = database_name(&tenancy, tenant)?;
         crate::replicas::lease_into(
@@ -430,6 +431,7 @@ impl Bootstrapper for SchemaPerTenant {
 
     async fn bootstrap(&self, tenant: &Tenant, scope: &mut Scope) -> Result<()> {
         let tenancy = scope.tenancy().clone();
+        crate::replicas::wait_for_primary(&tenancy).await;
         let config =
             schema_connection_config(&tenancy, tenant, self.template.as_deref(), &self.shared)?;
         crate::replicas::lease_into(
@@ -506,6 +508,7 @@ impl Bootstrapper for RowLevelSecurity {
 
     async fn bootstrap(&self, tenant: &Tenant, scope: &mut Scope) -> Result<()> {
         let tenancy = scope.tenancy().clone();
+        crate::replicas::wait_for_primary(&tenancy).await;
         let setting = validate_setting(&tenancy.config().database.rls_setting)?.to_owned();
         scope.insert(RlsTenant {
             setting,
@@ -591,6 +594,7 @@ impl Bootstrapper for Hybrid {
     async fn bootstrap(&self, tenant: &Tenant, scope: &mut Scope) -> Result<()> {
         use crate::config::Placement;
         let tenancy = scope.tenancy().clone();
+        crate::replicas::wait_for_primary(&tenancy).await;
         let setting = validate_setting(&tenancy.config().database.rls_setting)?.to_owned();
         scope.insert(RlsTenant {
             setting,

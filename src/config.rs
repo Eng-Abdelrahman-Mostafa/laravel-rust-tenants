@@ -249,6 +249,20 @@ pub enum FailbackMode {
     Auto,
 }
 
+/// Synchronous replication, managed on the primary (`synchronous_standby_names`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Leave `synchronous_standby_names` alone (the default).
+    Off,
+    /// Every commit waits until at least one replica has it (`ANY 1 (*)`), so a promotion loses
+    /// nothing; with no replica streaming, commits stop waiting until one is back, so writes never
+    /// hang on a lost replica.
+    On,
+    /// Like `on`, but never stop waiting: with no replica, commits block (no data can be lost,
+    /// writes can stall).
+    Strict,
+}
+
 /// Primary failover settings. PostgreSQL only.
 #[derive(Debug, Clone)]
 pub struct FailoverSettings {
@@ -284,6 +298,14 @@ pub struct FailoverSettings {
     /// How long a promotion or switchover waits for replay to catch up and for the promotion
     /// itself (`TENANCY_FAILOVER_TIMEOUT`, seconds, default 30).
     pub timeout: Duration,
+    /// `TENANCY_FAILOVER_SYNC`: `off` (default), `on` or `strict`.
+    pub sync: SyncMode,
+    /// How often to check while the primary is failing (`TENANCY_FAILOVER_RECHECK_INTERVAL`,
+    /// seconds, default 1), so a failover takes about `after` × this.
+    pub recheck_interval: Duration,
+    /// How long a tenant scope that starts while the primary is down waits for a primary
+    /// (`TENANCY_FAILOVER_WAIT`, seconds, default 10) before it runs anyway (and its writes fail).
+    pub wait: Duration,
 }
 
 impl Default for FailoverSettings {
@@ -300,6 +322,9 @@ impl Default for FailoverSettings {
             password: None,
             connections: Vec::new(),
             timeout: Duration::from_secs(30),
+            sync: SyncMode::Off,
+            recheck_interval: Duration::from_secs(1),
+            wait: Duration::from_secs(10),
         }
     }
 }
@@ -516,6 +541,19 @@ fn failover_from_env(failover: &mut FailoverSettings, env: &Env) {
     }
     if let Some(timeout) = seconds(env, "TENANCY_FAILOVER_TIMEOUT") {
         failover.timeout = timeout.max(Duration::from_secs(1));
+    }
+    if let Some(sync) = env.get::<String>("TENANCY_FAILOVER_SYNC") {
+        failover.sync = match sync.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => SyncMode::On,
+            "strict" => SyncMode::Strict,
+            _ => SyncMode::Off,
+        };
+    }
+    if let Some(recheck) = seconds(env, "TENANCY_FAILOVER_RECHECK_INTERVAL") {
+        failover.recheck_interval = recheck.max(Duration::from_millis(100));
+    }
+    if let Some(wait) = seconds(env, "TENANCY_FAILOVER_WAIT") {
+        failover.wait = wait;
     }
 }
 

@@ -718,6 +718,40 @@ fn fingerprint(keys: &[String]) -> String {
     format!("{:08x}", (hash ^ (hash >> 32)) & 0xffff_ffff)
 }
 
+/// When failover is on and the primary is down, wait (up to `TENANCY_FAILOVER_WAIT`) for a
+/// primary before a tenant scope starts, checking as it waits, so requests during a failover take
+/// a few seconds longer instead of failing. Admin paths wait too.
+pub(crate) async fn wait_for_primary(tenancy: &Tenancy) {
+    let monitor = tenancy.replicas();
+    let cluster = monitor.cluster();
+    let wait = cluster.settings().wait;
+    if cluster.settings().mode == crate::config::FailoverMode::Off || wait.is_zero() {
+        return;
+    }
+    cluster.configure(tenancy);
+    if cluster.primary_reachable() != Some(false) {
+        return;
+    }
+    let deadline = Instant::now() + wait;
+    while cluster.primary_reachable() == Some(false) && Instant::now() < deadline {
+        // One check at a time per process; the others wait for its result.
+        if monitor.refreshing.swap(true, Ordering::AcqRel) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        } else {
+            monitor.refresh_with(false).await;
+            if cluster.primary_reachable() == Some(false) {
+                tokio::time::sleep(
+                    cluster
+                        .settings()
+                        .recheck_interval
+                        .min(Duration::from_secs(1)),
+                )
+                .await;
+            }
+        }
+    }
+}
+
 /// Lease the pool of `tenant`'s connection `family` (whose primary-only config is `config`) for a
 /// scope, routed to its healthy replicas, and make it the scope's connection. `database` is the
 /// tenant's own database, for URL entries.

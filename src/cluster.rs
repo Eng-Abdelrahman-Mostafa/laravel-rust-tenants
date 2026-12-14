@@ -30,6 +30,8 @@
 //! replicas are synchronous (`synchronous_standby_names` on the primary).
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -88,6 +90,12 @@ pub struct MemberStatus {
     pub receiver: Option<String>,
     /// Whether new transactions are read-only (`default_transaction_read_only`).
     pub read_only: bool,
+    /// Its `synchronous_standby_names` (a primary's matters).
+    #[serde(default)]
+    pub sync_names: String,
+    /// Settings waiting for a restart.
+    #[serde(default)]
+    pub pending_restart: Vec<String>,
     /// Failing checks in a row.
     pub failures: u32,
     /// When it was checked, in milliseconds since the Unix epoch.
@@ -130,6 +138,12 @@ pub struct Observed {
     pub receiver: Option<String>,
     /// See [`MemberStatus::read_only`].
     pub read_only: bool,
+    /// Replicas streaming from it (a primary's `pg_stat_replication`).
+    pub senders: u32,
+    /// Its `synchronous_standby_names`.
+    pub sync_names: String,
+    /// Settings changed but waiting for a restart.
+    pub pending_restart: Vec<String>,
 }
 
 impl Observed {
@@ -484,7 +498,10 @@ const PROBE_SQL: &str = "SELECT pg_is_in_recovery() AS standby, \
     (pg_last_wal_replay_lsn() - '0/0'::pg_lsn)::bigint AS replayed, \
     (SELECT pid FROM pg_stat_wal_receiver LIMIT 1) AS receiver_pid, \
     (SELECT status FROM pg_stat_wal_receiver LIMIT 1)::text AS receiver, \
-    current_setting('default_transaction_read_only') = 'on' AS read_only";
+    current_setting('default_transaction_read_only') = 'on' AS read_only, \
+    (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming')::int AS senders, \
+    current_setting('synchronous_standby_names') AS sync_names, \
+    (SELECT string_agg(name, ',' ORDER BY name) FROM pg_settings WHERE pending_restart) AS pending_restart";
 
 async fn probe(config: &ConnectionConfig, timeout: Duration) -> Probe {
     let connection = laravel::db::manager()
@@ -525,6 +542,23 @@ async fn probe(config: &ConnectionConfig, timeout: Duration) -> Probe {
         replayed: get_u64("replayed"),
         receiver,
         read_only: row.try_get::<bool>("read_only").unwrap_or(false),
+        senders: row
+            .try_get::<Option<i32>>("senders")
+            .ok()
+            .flatten()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0),
+        sync_names: row
+            .try_get::<Option<String>>("sync_names")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        pending_restart: row
+            .try_get::<Option<String>>("pending_restart")
+            .ok()
+            .flatten()
+            .map(|list| list.split(',').map(str::to_owned).collect())
+            .unwrap_or_default(),
     })
 }
 
@@ -667,6 +701,117 @@ fn truncate(text: &str) -> String {
     let mut out: String = text.chars().take(300).collect();
     out.push('…');
     out
+}
+
+/// How [`Cluster::rejoin`] brings an old primary back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejoin {
+    /// `pg_rewind`, falling back to a fresh copy when the WAL it needs is gone.
+    Auto,
+    /// `pg_rewind` only.
+    Rewind,
+    /// A fresh copy (`pg_basebackup`) only.
+    Clone,
+}
+
+/// The PostgreSQL server on this host, for [`Cluster::rejoin`] and [`Cluster::tend`].
+#[derive(Debug, Clone)]
+pub struct LocalServer {
+    /// Its data directory.
+    pub data_dir: PathBuf,
+    /// Where `pg_ctl`, `pg_rewind` and `pg_basebackup` are (`None`: `PATH`).
+    pub bindir: Option<PathBuf>,
+    /// The log file it is started with (`None`: `<data-dir>-rejoin.log` next to it).
+    pub log: Option<PathBuf>,
+}
+
+fn output_text(out: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .trim()
+    .to_owned()
+}
+
+impl LocalServer {
+    fn bin(&self, name: &str) -> PathBuf {
+        self.bindir
+            .as_ref()
+            .map_or_else(|| PathBuf::from(name), |dir| dir.join(name))
+    }
+
+    fn pg_ctl(&self, args: &[&str]) -> Result<std::process::Output, String> {
+        Command::new(self.bin("pg_ctl"))
+            .arg("-D")
+            .arg(&self.data_dir)
+            .args(args)
+            .output()
+            .map_err(|error| format!("pg_ctl couldn't run: {error}"))
+    }
+
+    /// Whether the server is running.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.pg_ctl(&["status"])
+            .is_ok_and(|out| out.status.success())
+    }
+
+    /// Whether it is set up to start as a replica (`standby.signal`).
+    #[must_use]
+    pub fn is_replica(&self) -> bool {
+        self.data_dir.join("standby.signal").exists()
+    }
+
+    fn log_file(&self) -> PathBuf {
+        self.log.clone().unwrap_or_else(|| {
+            let name = self.data_dir.file_name().map_or_else(
+                || "postgres".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            self.data_dir
+                .parent()
+                .unwrap_or(&self.data_dir)
+                .join(format!("{name}-rejoin.log"))
+        })
+    }
+
+    /// Start it and wait until it accepts connections.
+    ///
+    /// # Errors
+    ///
+    /// When `pg_ctl start` fails.
+    pub fn start(&self) -> Result<(), String> {
+        let log = self.log_file();
+        let log = log.to_string_lossy().into_owned();
+        let out = self.pg_ctl(&["-l", &log, "-w", "-t", "120", "start"])?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!("pg_ctl start failed: {}", output_text(&out)))
+        }
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        let out = self.pg_ctl(&["-m", "fast", "-w", "-t", "120", "stop"])?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!("pg_ctl stop failed: {}", output_text(&out)))
+        }
+    }
+
+    fn restart(&self) -> Result<(), String> {
+        let log = self.log_file();
+        let log = log.to_string_lossy().into_owned();
+        let out = self.pg_ctl(&["-m", "fast", "-l", &log, "-w", "-t", "120", "restart"])?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!("pg_ctl restart failed: {}", output_text(&out)))
+        }
+    }
 }
 
 /// What [`Cluster::configure`] learned from the application's configuration.
@@ -936,7 +1081,9 @@ impl Cluster {
             if let Ok(Some(election)) = store.get::<Election>(&self.shared_key("election")).await {
                 *self.lock_election() = election;
             }
-            if !force {
+            // While the primary is failing every process checks, so the failover isn't held up
+            // by one process's interval.
+            if !force && !self.is_failing() {
                 let lock = store.lock(
                     &self.shared_key("check"),
                     self.replica_settings
@@ -991,6 +1138,7 @@ impl Cluster {
             }
             None => {}
         }
+        self.manage_sync(&probes).await;
         if let Some(store) = shared
             && let Err(error) = store
                 .put(&self.shared_key("election"), &self.election(), ELECTION_TTL)
@@ -999,6 +1147,69 @@ impl Cluster {
             tracing::warn!(%error, "the cluster state couldn't be shared");
         }
         self.apply();
+    }
+
+    /// Whether the primary is failing: it missed its last check, or no primary answered.
+    #[must_use]
+    pub fn is_failing(&self) -> bool {
+        self.lock_election().failures > 0 || self.primary_reachable() == Some(false)
+    }
+
+    /// Keep `synchronous_standby_names` on the primary as `TENANCY_FAILOVER_SYNC` says: `ANY 1
+    /// (*)` while a replica streams (or always, when strict), empty otherwise.
+    async fn manage_sync(&self, probes: &BTreeMap<String, Probe>) {
+        let sync = self.settings.sync;
+        if sync == crate::config::SyncMode::Off {
+            return;
+        }
+        let Some(primary) = self.primary() else {
+            return;
+        };
+        let Some(Ok(seen)) = probes.get(&primary) else {
+            return;
+        };
+        if seen.standby {
+            return;
+        }
+        let desired = if sync == crate::config::SyncMode::Strict || seen.senders > 0 {
+            "ANY 1 (*)"
+        } else {
+            ""
+        };
+        if seen.sync_names.trim() == desired {
+            return;
+        }
+        let outcome = async {
+            let config = self.admin(&primary)?;
+            run(
+                &config,
+                format!(
+                    "ALTER SYSTEM SET synchronous_standby_names = {}",
+                    literal(desired)
+                ),
+                self.settings.timeout,
+            )
+            .await?;
+            run(
+                &config,
+                "SELECT pg_reload_conf()".into(),
+                self.settings.timeout,
+            )
+            .await
+        }
+        .await;
+        match outcome {
+            Ok(()) if desired.is_empty() => tracing::warn!(
+                primary = %primary,
+                "no replica streams: commits no longer wait for one until a replica is back"
+            ),
+            Ok(()) => {
+                tracing::info!(primary = %primary, "commits wait for a replica (synchronous)")
+            }
+            Err(error) => {
+                tracing::error!(primary = %primary, %error, "couldn't set synchronous replication");
+            }
+        }
     }
 
     fn note_error(&self, error: &str) {
@@ -1032,6 +1243,8 @@ impl Cluster {
                         replayed: seen.replayed,
                         receiver: seen.receiver.clone(),
                         read_only: seen.read_only,
+                        sync_names: seen.sync_names.clone(),
+                        pending_restart: seen.pending_restart.clone(),
                         failures: 0,
                         checked_at_ms,
                         error: (role == Role::Fenced).then(|| {
@@ -1047,6 +1260,8 @@ impl Cluster {
                         replayed: None,
                         receiver: None,
                         read_only: false,
+                        sync_names: String::new(),
+                        pending_restart: Vec::new(),
                         failures: previous_failures.saturating_add(1),
                         checked_at_ms,
                         error: Some(error.clone()),
@@ -1512,6 +1727,288 @@ impl Cluster {
         Ok((conninfo, password))
     }
 
+    /// Rejoin the server on this host as a replica of `source`: stop it, rewind it (or replace
+    /// it with a fresh copy), keep its `postgresql.conf`, `pg_hba.conf` and `pg_ident.conf`, and
+    /// start it. Returns the steps taken. Blocking: it runs `pg_ctl`, `pg_rewind` and
+    /// `pg_basebackup`.
+    ///
+    /// # Errors
+    ///
+    /// When a step fails; a failed copy puts the old data back.
+    pub fn rejoin(
+        &self,
+        local: &LocalServer,
+        source: &str,
+        method: Rejoin,
+    ) -> Result<Vec<String>, String> {
+        let (conninfo, password) = self.conninfo(source)?;
+        let data = &local.data_dir;
+        let mut steps = Vec::new();
+        if local.running() {
+            steps.push("Stopped the old primary".to_owned());
+            local.stop()?;
+        }
+        // pg_rewind and pg_basebackup copy the source's configuration files; keep this server's.
+        let kept: Vec<(&str, Vec<u8>)> = ["postgresql.conf", "pg_hba.conf", "pg_ident.conf"]
+            .iter()
+            .filter_map(|file| {
+                std::fs::read(data.join(file))
+                    .ok()
+                    .map(|bytes| (*file, bytes))
+            })
+            .collect();
+        let restore = |dir: &std::path::Path| -> Result<(), String> {
+            for (file, bytes) in &kept {
+                std::fs::write(dir.join(file), bytes).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        };
+        let mut rewound = false;
+        if method != Rejoin::Clone {
+            let mut rewind = Command::new(local.bin("pg_rewind"));
+            rewind
+                .arg("--target-pgdata")
+                .arg(data)
+                .arg(format!("--source-server={conninfo}"))
+                .arg("--write-recovery-conf");
+            if let Some(password) = &password {
+                rewind.env("PGPASSWORD", password);
+            }
+            let out = rewind
+                .output()
+                .map_err(|error| format!("pg_rewind couldn't run: {error}"))?;
+            restore(data)?;
+            if out.status.success() {
+                rewound = true;
+                steps.push(format!("Rewinding onto {source}: done"));
+            } else if method == Rejoin::Rewind {
+                return Err(format!("pg_rewind failed: {}", output_text(&out)));
+            } else {
+                steps.push(format!(
+                    "pg_rewind couldn't rewind it (keep more WAL with wal_keep_size to avoid a copy): {}",
+                    output_text(&out)
+                ));
+            }
+        }
+        if !rewound {
+            let name = data.file_name().map_or_else(
+                || "data".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let aside = data.with_file_name(format!("{name}.rejoin-old"));
+            let _ = std::fs::remove_dir_all(&aside);
+            std::fs::rename(data, &aside).map_err(|error| error.to_string())?;
+            let mut backup = Command::new(local.bin("pg_basebackup"));
+            backup
+                .arg(format!("--dbname={conninfo}"))
+                .arg("-D")
+                .arg(data)
+                .args(["-R", "-X", "stream", "--checkpoint=fast"]);
+            if let Some(password) = &password {
+                backup.env("PGPASSWORD", password);
+            }
+            let out = backup
+                .output()
+                .map_err(|error| format!("pg_basebackup couldn't run: {error}"))?;
+            if !out.status.success() {
+                let _ = std::fs::remove_dir_all(data);
+                let _ = std::fs::rename(&aside, data);
+                return Err(format!(
+                    "pg_basebackup failed, the old data is back in place: {}",
+                    output_text(&out)
+                ));
+            }
+            restore(data)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|error| error.to_string())?;
+            }
+            std::fs::remove_dir_all(&aside).map_err(|error| error.to_string())?;
+            steps.push(format!("Copied {source} with pg_basebackup"));
+        }
+        local.start()?;
+        steps.push("Started it as a replica".to_owned());
+        Ok(steps)
+    }
+
+    /// One pass of `tenants:cluster:agent` for the server on this host (`server`, as the cluster
+    /// lists it), after a check: rejoin it when it is fenced, start it when it is stopped (as a
+    /// replica, as the still-elected primary when no other primary answers, or rejoined when
+    /// another took over), restart a replica with settings waiting for a restart. Returns what it
+    /// did.
+    ///
+    /// # Errors
+    ///
+    /// When a step fails.
+    pub fn tend(&self, local: &LocalServer, server: &str) -> Result<Option<String>, String> {
+        let statuses = self.statuses();
+        let mine = statuses.iter().find(|status| status.server == server);
+        let other_primary = statuses
+            .iter()
+            .find(|status| status.role == Role::Primary && status.server != server)
+            .map(|status| status.server.clone());
+        if local.running() {
+            let Some(mine) = mine else {
+                return Ok(None);
+            };
+            match mine.role {
+                Role::Fenced => {
+                    let source = other_primary
+                        .ok_or("it is fenced but no other primary answers; leaving it fenced")?;
+                    let steps = self.rejoin(local, &source, Rejoin::Auto)?;
+                    Ok(Some(format!(
+                        "Rejoined {server} as a replica of {source}: {}",
+                        steps.join("; ")
+                    )))
+                }
+                Role::Replica if !mine.pending_restart.is_empty() => {
+                    local.restart()?;
+                    Ok(Some(format!(
+                        "Restarted the replica {server} to apply {}",
+                        mine.pending_restart.join(", ")
+                    )))
+                }
+                _ => Ok(None),
+            }
+        } else if local.is_replica() {
+            local.start()?;
+            Ok(Some(format!("Started the replica {server}")))
+        } else if let Some(source) = other_primary {
+            // It was a primary, and another server took over: never start it as a primary.
+            let steps = self.rejoin(local, &source, Rejoin::Auto)?;
+            Ok(Some(format!(
+                "Rejoined {server} as a replica of {source}: {}",
+                steps.join("; ")
+            )))
+        } else if self.primary().as_deref() == Some(server) {
+            local.start()?;
+            Ok(Some(format!("Started the primary {server} again")))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Turn on what rewinding and fast failover need on every server that answers
+    /// (`wal_log_hints`, `wal_keep_size` of at least 1 GB, `wal_receiver_timeout` of at most 5 s,
+    /// `hot_standby`), reload, and return each server's settings still waiting for a restart.
+    /// Needs a superuser as the cluster role.
+    pub async fn setup(&self) -> Vec<(String, Result<Vec<String>, String>)> {
+        let timeout = self.settings.timeout;
+        let mut report = Vec::new();
+        for key in self.members() {
+            let outcome = async {
+                let config = self.admin(&key)?;
+                let connection = laravel::db::manager()
+                    .connect(config.clone())
+                    .map_err(|error| error.to_string())?;
+                let row = connection
+                    .query(
+                        "SELECT current_setting('wal_log_hints') = 'on' \
+                                OR current_setting('data_checksums') = 'on' AS hints, \
+                         pg_size_bytes(current_setting('wal_keep_size')) AS keep, \
+                         (SELECT setting::int FROM pg_settings WHERE name = 'wal_receiver_timeout') \
+                             AS receiver_timeout_ms, \
+                         current_setting('hot_standby') = 'on' AS hot_standby",
+                    )
+                    .select_one()
+                    .await;
+                connection.close().await;
+                let row = row
+                    .map_err(|error| error.to_string())?
+                    .ok_or("the settings query returned nothing")?;
+                let mut statements = Vec::new();
+                if !row.try_get::<bool>("hints").unwrap_or(false) {
+                    statements.push("ALTER SYSTEM SET wal_log_hints = on");
+                }
+                if row.try_get::<i64>("keep").unwrap_or(0) < 1024 * 1024 * 1024 {
+                    statements.push("ALTER SYSTEM SET wal_keep_size = '1GB'");
+                }
+                let receiver_timeout = row.try_get::<i32>("receiver_timeout_ms").unwrap_or(60_000);
+                if receiver_timeout == 0 || receiver_timeout > 5_000 {
+                    statements.push("ALTER SYSTEM SET wal_receiver_timeout = '5s'");
+                }
+                if !row.try_get::<bool>("hot_standby").unwrap_or(true) {
+                    statements.push("ALTER SYSTEM SET hot_standby = on");
+                }
+                for statement in &statements {
+                    run(&config, (*statement).to_owned(), timeout).await?;
+                }
+                run(&config, "SELECT pg_reload_conf()".into(), timeout).await?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let seen = probe(&config, timeout).await?;
+                Ok::<_, String>(seen.pending_restart)
+            }
+            .await;
+            report.push((key, outcome));
+        }
+        report
+    }
+
+    /// Create (or update) a login role with exactly what failover needs, on the primary (roles
+    /// replicate): `REPLICATION`, `pg_read_all_stats`, `pg_signal_backend`, `pg_promote`,
+    /// `pg_reload_conf`, `ALTER SYSTEM` on the settings failover changes, and the functions
+    /// `pg_rewind` reads files with. `pg_hba.conf` still has to let it connect for replication.
+    ///
+    /// # Errors
+    ///
+    /// When the name is invalid, no primary answers, or a statement fails.
+    pub async fn create_role(&self, name: &str, password: &str) -> Result<(), String> {
+        if name.is_empty()
+            || name.len() > 63
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || name.starts_with(|c: char| c.is_ascii_digit())
+        {
+            return Err(format!("`{name}` isn't a plain role name"));
+        }
+        let primary = self
+            .primary()
+            .ok_or("no primary is known; run tenants:cluster first")?;
+        let config = self.admin(&primary)?;
+        let timeout = self.settings.timeout;
+        let exists = select_text(
+            &config,
+            "SELECT string_agg(rolname, ',') AS names FROM pg_roles",
+            "names",
+            timeout,
+        )
+        .await?
+        .unwrap_or_default()
+        .split(',')
+        .any(|role| role == name);
+        let verb = if exists { "ALTER" } else { "CREATE" };
+        run(
+            &config,
+            format!(
+                "{verb} ROLE \"{name}\" LOGIN REPLICATION PASSWORD {}",
+                literal(password)
+            ),
+            timeout,
+        )
+        .await
+        .map_err(|_| format!("couldn't {} the role {name}", verb.to_ascii_lowercase()))?;
+        for grant in [
+            format!("GRANT pg_read_all_stats, pg_signal_backend TO \"{name}\""),
+            format!(
+                "GRANT EXECUTE ON FUNCTION pg_catalog.pg_promote(boolean, integer) TO \"{name}\""
+            ),
+            format!("GRANT EXECUTE ON FUNCTION pg_catalog.pg_reload_conf() TO \"{name}\""),
+            format!(
+                "GRANT ALTER SYSTEM ON PARAMETER default_transaction_read_only, primary_conninfo, \
+                 synchronous_standby_names TO \"{name}\""
+            ),
+            format!(
+                "GRANT EXECUTE ON FUNCTION pg_catalog.pg_ls_dir(text, boolean, boolean), \
+                 pg_catalog.pg_stat_file(text, boolean), pg_catalog.pg_read_binary_file(text), \
+                 pg_catalog.pg_read_binary_file(text, bigint, bigint, boolean) TO \"{name}\""
+            ),
+        ] {
+            run(&config, grant, timeout).await?;
+        }
+        Ok(())
+    }
+
     /// Point the managed connections (central, template, `TENANCY_FAILOVER_CONNECTIONS`) at the
     /// elected primary, when it changed since the last time.
     fn apply(&self) {
@@ -1588,7 +2085,7 @@ mod tests {
             position: Some(position),
             replayed: Some(position),
             receiver: receiver.map(str::to_owned),
-            read_only: false,
+            ..Observed::default()
         })
     }
 

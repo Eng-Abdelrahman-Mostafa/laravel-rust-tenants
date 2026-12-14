@@ -131,14 +131,22 @@ fn start_cluster_checks(tenancy: &Tenancy) {
     }
     tenancy.replicas().cluster().configure(tenancy);
     let interval = settings.check_interval;
+    let recheck = settings.failover.recheck_interval;
     let monitor = std::sync::Arc::downgrade(tenancy.replicas());
     laravel::task::spawn(crate::context::scope_frame(None, async move {
+        let mut pause = interval;
         loop {
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(pause).await;
             let Some(monitor) = monitor.upgrade() else {
                 break;
             };
             monitor.refresh().await;
+            // While the primary is failing, check fast so the failover isn't held up.
+            pause = if monitor.cluster().is_failing() {
+                recheck.min(interval)
+            } else {
+                interval
+            };
         }
     }));
 }

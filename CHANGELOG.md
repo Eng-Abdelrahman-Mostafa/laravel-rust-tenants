@@ -20,7 +20,15 @@ All notable changes to this project are documented here. The format follows
   - `tenants:cluster`, `tenants:cluster:switchover` (failback without losing writes, also
     automatic with `TENANCY_FAILBACK=auto`) and `tenants:cluster:rejoin` (`pg_rewind`, or a fresh
     copy when the WAL is gone);
-  - cluster checks on a timer in every process.
+  - cluster checks on a timer in every process, every second while the primary is failing;
+  - `TENANCY_FAILOVER_SYNC=on|strict` manages `synchronous_standby_names` on the primary so a
+    promotion loses no commit (`on` stops waiting while no replica streams);
+  - tenant scopes that start while the primary is down wait up to `TENANCY_FAILOVER_WAIT` for the
+    new one instead of failing;
+  - `tenants:cluster:agent`, run on each database host, rejoins a fenced old primary, starts a
+    stopped server in its proper role and restarts replicas whose settings need it;
+  - `tenants:cluster:setup` applies the server settings failover needs and can create a
+    least-privilege failover role.
 
 ### Fixed
 
@@ -33,7 +41,9 @@ All notable changes to this project are documented here. The format follows
 - A real primary and two streaming replicas: an outside promotion followed and the old primary
   fenced and re-copied; a partition that must not promote; the primary killed and exactly one
   replica promoted by two monitors through Redis; the other replica following it; the old
-  primary rewound and switched back to without losing a write.
+  primary rewound by the host agent and switched back to without losing a write; a request held
+  through the failover; synchronous replication turned on and off with the replica; the setup
+  command and its role; a stopped replica started by its agent.
 
 ## [0.2.0] - 2026-12-14
 
