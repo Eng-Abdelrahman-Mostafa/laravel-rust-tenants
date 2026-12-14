@@ -107,6 +107,7 @@ impl ServiceProvider for TenancyServiceProvider {
         let tenancy = app.resolve::<Tenancy>().await?;
         // Pin the central connection name now, before anything can change the default.
         let _ = tenancy.central_connection();
+        start_cluster_checks(&tenancy);
         if let Ok(raw) = std::env::var(PROCESS_TENANT_ENV)
             && !raw.is_empty()
         {
@@ -116,6 +117,38 @@ impl ServiceProvider for TenancyServiceProvider {
         }
         Ok(())
     }
+}
+
+/// With failover on, check the cluster on a timer, so a dead primary is noticed (and replaced)
+/// even when no tenant scope starts: identifying a tenant needs the central database.
+fn start_cluster_checks(tenancy: &Tenancy) {
+    let settings = &tenancy.config().replicas;
+    if settings.failover.mode == crate::config::FailoverMode::Off
+        || settings.check_interval.is_zero()
+        || laravel::context::Context::current().is_none()
+    {
+        return;
+    }
+    tenancy.replicas().cluster().configure(tenancy);
+    let interval = settings.check_interval;
+    let recheck = settings.failover.recheck_interval;
+    let monitor = std::sync::Arc::downgrade(tenancy.replicas());
+    laravel::task::spawn(crate::context::scope_frame(None, async move {
+        let mut pause = interval;
+        loop {
+            tokio::time::sleep(pause).await;
+            let Some(monitor) = monitor.upgrade() else {
+                break;
+            };
+            monitor.refresh().await;
+            // While the primary is failing, check fast so the failover isn't held up.
+            pause = if monitor.cluster().is_failing() {
+                recheck.min(interval)
+            } else {
+                interval
+            };
+        }
+    }));
 }
 
 /// Point every framework store that keeps its data in a database, and names no connection, at the

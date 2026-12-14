@@ -4,6 +4,57 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-14
+
+0.2.0 was never published to crates.io; its changes ship in this release.
+
+### Added
+
+- Primary failover for PostgreSQL (`TENANCY_FAILOVER`):
+  - `follow` finds the primary among the configured servers (`TENANCY_PRIMARY_HOST` plus
+    `TENANCY_READ_HOSTS`) and sends writes there: tenant pools, provisioning, migrations, and the
+    central and template connections;
+  - `auto` also promotes the replica with the most WAL after `TENANCY_FAILOVER_AFTER` failed
+    checks, once across processes (a lock in the shared central cache store), never while a
+    replica still streams from the old primary, and within `TENANCY_FAILOVER_MAX_DATA_LOSS`;
+    the other replicas are pointed at the new primary;
+  - a primary that loses the election is fenced (read-only, sessions ended) and never written to;
+  - `tenants:cluster`, `tenants:cluster:switchover` (failback without losing writes, also
+    automatic with `TENANCY_FAILBACK=auto`) and `tenants:cluster:rejoin` (`pg_rewind`, or a fresh
+    copy when the WAL is gone);
+  - cluster checks on a timer in every process, every second while the primary is failing;
+  - `TENANCY_FAILOVER_SYNC=on|strict` manages `synchronous_standby_names` on the primary so a
+    promotion loses no commit (`on` stops waiting while no replica streams);
+  - tenant scopes that start while the primary is down wait up to `TENANCY_FAILOVER_WAIT` for the
+    new one instead of failing;
+  - `tenants:cluster:agent`, run on each database host, rejoins a fenced old primary, starts a
+    stopped server in its proper role and restarts replicas whose settings need it;
+  - `tenants:cluster:setup` applies the server settings failover needs and can create a
+    least-privilege failover role.
+
+### Changed
+
+- `TENANCY_FAILOVER_SYNC` defaults to `on` when `TENANCY_FAILOVER=auto` and it isn't set; set it
+  to `off` to keep asynchronous commits.
+- `tenants:cluster --strict` also fails when a replica isn't streaming.
+
+### Fixed
+
+- A replica that stopped streaming from a primary that is up is taken out of rotation; before, it
+  reported a lag of zero and kept serving stale reads.
+- A server listed as a replica but out of recovery (promoted) is taken out of rotation.
+
+### Tests
+
+- A real primary and two streaming replicas: an outside promotion followed and the old primary
+  fenced and re-copied; a partition that must not promote; the primary killed and exactly one
+  replica promoted by two monitors through Redis; the other replica following it; the old
+  primary rewound by the host agent and switched back to without losing a write; a request held
+  through the failover; synchronous replication turned on and off with the replica; the setup
+  command and its role; a stopped replica started by its agent.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

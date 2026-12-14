@@ -221,6 +221,114 @@ pub struct ReplicaSettings {
     /// Share replica health and coordinate checks through the central cache store when it is
     /// shared between processes, such as Redis (`TENANCY_REPLICA_SHARED_STATE`, default true).
     pub shared_state: bool,
+    /// Primary failover. See [`tenancy::cluster`](crate::cluster).
+    pub failover: FailoverSettings,
+}
+
+/// What the package does when the primary changes or fails. PostgreSQL only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailoverMode {
+    /// Writes always go to the template connection's host (the default).
+    Off,
+    /// Find the primary among the configured servers on every check and send writes there, so a
+    /// failover done by something else (Patroni, a managed service, a person) is followed.
+    Follow,
+    /// [`Follow`](Self::Follow), and promote the most up-to-date replica when the primary has
+    /// failed `TENANCY_FAILOVER_AFTER` checks in a row and no replica still streams from it.
+    /// Needs a shared central cache store (Redis or the database), so only one process promotes.
+    Auto,
+}
+
+/// When the preferred primary is back as a caught-up replica after a failover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailbackMode {
+    /// Keep the promoted server as the primary; switch back with `tenants:db-switchover`.
+    Manual,
+    /// Switch back automatically once the preferred primary has streamed and caught up for
+    /// `TENANCY_REPLICA_RISE` checks in a row. Writes pause for the switch.
+    Auto,
+}
+
+/// Synchronous replication, managed on the primary (`synchronous_standby_names`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Leave `synchronous_standby_names` alone (the default).
+    Off,
+    /// Every commit waits until at least one replica has it (`ANY 1 (*)`), so a promotion loses
+    /// nothing; with no replica streaming, commits stop waiting until one is back, so writes never
+    /// hang on a lost replica.
+    On,
+    /// Like `on`, but never stop waiting: with no replica, commits block (no data can be lost,
+    /// writes can stall).
+    Strict,
+}
+
+/// Primary failover settings. PostgreSQL only.
+#[derive(Debug, Clone)]
+pub struct FailoverSettings {
+    /// `TENANCY_FAILOVER`: `off` (default), `follow` or `auto`.
+    pub mode: FailoverMode,
+    /// The preferred primary, as `host` or `host:port` (`TENANCY_PRIMARY_HOST`). `None`: the
+    /// template connection's host. The cluster is this server plus `TENANCY_READ_HOSTS`.
+    pub primary_host: Option<String>,
+    /// Failed checks of the primary in a row before a replica is promoted
+    /// (`TENANCY_FAILOVER_AFTER`, default 3).
+    pub after: u32,
+    /// The most WAL, in bytes, a replica may be missing compared with the last position seen on
+    /// the primary and still be promoted (`TENANCY_FAILOVER_MAX_DATA_LOSS`). `None`: any.
+    pub max_data_loss: Option<u64>,
+    /// `TENANCY_FAILBACK`: `manual` (default) or `auto`.
+    pub failback: FailbackMode,
+    /// Make a primary that lost the election read-only and end its client sessions
+    /// (`TENANCY_FAILOVER_FENCE`, default true).
+    pub fence: bool,
+    /// After a promotion, point the other replicas at the new primary
+    /// (`TENANCY_FAILOVER_REPOINT_REPLICAS`, default true).
+    pub repoint_replicas: bool,
+    /// The role the cluster is checked, promoted and fenced with (`TENANCY_CLUSTER_USERNAME`).
+    /// `None`: the template connection's. Needs `pg_promote`, `ALTER SYSTEM` and
+    /// `pg_read_all_stats` rights; a superuser has them all.
+    pub username: Option<String>,
+    /// Its password (`TENANCY_CLUSTER_PASSWORD`).
+    pub password: Option<String>,
+    /// More connections to point at the new primary, besides the central and template ones
+    /// (`TENANCY_FAILOVER_CONNECTIONS`, comma-separated names). Only connections whose host is
+    /// one of the cluster's servers are changed.
+    pub connections: Vec<String>,
+    /// How long a promotion or switchover waits for replay to catch up and for the promotion
+    /// itself (`TENANCY_FAILOVER_TIMEOUT`, seconds, default 30).
+    pub timeout: Duration,
+    /// `TENANCY_FAILOVER_SYNC`: `off`, `on` or `strict`. From the environment it defaults to `on`
+    /// under `TENANCY_FAILOVER=auto` (the package's own promotions then lose nothing) and `off`
+    /// otherwise (with `follow`, whatever promotes also owns `synchronous_standby_names`).
+    pub sync: SyncMode,
+    /// How often to check while the primary is failing (`TENANCY_FAILOVER_RECHECK_INTERVAL`,
+    /// seconds, default 1), so a failover takes about `after` × this.
+    pub recheck_interval: Duration,
+    /// How long a tenant scope that starts while the primary is down waits for a primary
+    /// (`TENANCY_FAILOVER_WAIT`, seconds, default 10) before it runs anyway (and its writes fail).
+    pub wait: Duration,
+}
+
+impl Default for FailoverSettings {
+    fn default() -> Self {
+        Self {
+            mode: FailoverMode::Off,
+            primary_host: None,
+            after: 3,
+            max_data_loss: None,
+            failback: FailbackMode::Manual,
+            fence: true,
+            repoint_replicas: true,
+            username: None,
+            password: None,
+            connections: Vec::new(),
+            timeout: Duration::from_secs(30),
+            sync: SyncMode::Off,
+            recheck_interval: Duration::from_secs(1),
+            wait: Duration::from_secs(10),
+        }
+    }
 }
 
 impl Default for ReplicaSettings {
@@ -234,6 +342,7 @@ impl Default for ReplicaSettings {
             rise: 2,
             fall: 1,
             shared_state: true,
+            failover: FailoverSettings::default(),
         }
     }
 }
@@ -380,6 +489,7 @@ impl TenancyConfig {
         if let Some(concurrency) = env.get("TENANCY_CONCURRENCY") {
             config.concurrency = concurrency;
         }
+        failover_from_env(&mut config.replicas.failover, env);
         config.signing_key = env
             .get("TENANCY_SIGNING_KEY")
             .or_else(|| env.get("APP_KEY"));
@@ -393,6 +503,61 @@ impl TenancyConfig {
         self.central_domains
             .iter()
             .any(|central| crate::model::normalize_host(central) == host)
+    }
+}
+
+fn failover_from_env(failover: &mut FailoverSettings, env: &Env) {
+    if let Some(mode) = env.get::<String>("TENANCY_FAILOVER") {
+        failover.mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "follow" => FailoverMode::Follow,
+            "auto" | "on" | "true" | "1" => FailoverMode::Auto,
+            _ => FailoverMode::Off,
+        };
+    }
+    failover.primary_host = env
+        .get::<String>("TENANCY_PRIMARY_HOST")
+        .map(|host| host.trim().to_owned())
+        .filter(|host| !host.is_empty());
+    if let Some(after) = env.get::<u32>("TENANCY_FAILOVER_AFTER") {
+        failover.after = after.max(1);
+    }
+    failover.max_data_loss = env.get::<u64>("TENANCY_FAILOVER_MAX_DATA_LOSS");
+    if let Some(failback) = env.get::<String>("TENANCY_FAILBACK") {
+        failover.failback = match failback.trim().to_ascii_lowercase().as_str() {
+            "auto" | "on" | "true" | "1" => FailbackMode::Auto,
+            _ => FailbackMode::Manual,
+        };
+    }
+    if let Some(fence) = flag(env, "TENANCY_FAILOVER_FENCE") {
+        failover.fence = fence;
+    }
+    if let Some(repoint) = flag(env, "TENANCY_FAILOVER_REPOINT_REPLICAS") {
+        failover.repoint_replicas = repoint;
+    }
+    failover.username = env
+        .get::<String>("TENANCY_CLUSTER_USERNAME")
+        .filter(|name| !name.is_empty());
+    failover.password = env.get::<String>("TENANCY_CLUSTER_PASSWORD");
+    if let Some(connections) = env.get::<String>("TENANCY_FAILOVER_CONNECTIONS") {
+        failover.connections = split_list(&connections);
+    }
+    if let Some(timeout) = seconds(env, "TENANCY_FAILOVER_TIMEOUT") {
+        failover.timeout = timeout.max(Duration::from_secs(1));
+    }
+    failover.sync = match env.get::<String>("TENANCY_FAILOVER_SYNC") {
+        Some(sync) => match sync.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => SyncMode::On,
+            "strict" => SyncMode::Strict,
+            _ => SyncMode::Off,
+        },
+        None if failover.mode == FailoverMode::Auto => SyncMode::On,
+        None => failover.sync,
+    };
+    if let Some(recheck) = seconds(env, "TENANCY_FAILOVER_RECHECK_INTERVAL") {
+        failover.recheck_interval = recheck.max(Duration::from_millis(100));
+    }
+    if let Some(wait) = seconds(env, "TENANCY_FAILOVER_WAIT") {
+        failover.wait = wait;
     }
 }
 
@@ -420,4 +585,52 @@ fn split_list(value: &str) -> Vec<String> {
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failover(vars: &[(&str, &str)]) -> FailoverSettings {
+        TenancyConfig::from_env(&Env::from_iter(vars.iter().copied()))
+            .replicas
+            .failover
+    }
+
+    #[test]
+    fn synchronous_commits_default_on_only_when_the_package_promotes() {
+        assert_eq!(failover(&[]).sync, SyncMode::Off);
+        assert_eq!(
+            failover(&[("TENANCY_FAILOVER", "follow")]).sync,
+            SyncMode::Off
+        );
+        assert_eq!(failover(&[("TENANCY_FAILOVER", "auto")]).sync, SyncMode::On);
+        assert_eq!(
+            failover(&[
+                ("TENANCY_FAILOVER", "auto"),
+                ("TENANCY_FAILOVER_SYNC", "off")
+            ])
+            .sync,
+            SyncMode::Off
+        );
+        assert_eq!(
+            failover(&[
+                ("TENANCY_FAILOVER", "follow"),
+                ("TENANCY_FAILOVER_SYNC", "strict")
+            ])
+            .sync,
+            SyncMode::Strict
+        );
+    }
+
+    #[test]
+    fn failover_timings_parse_fractions() {
+        let settings = failover(&[
+            ("TENANCY_FAILOVER_RECHECK_INTERVAL", "0.5"),
+            ("TENANCY_FAILOVER_WAIT", "0"),
+        ]);
+        assert_eq!(settings.recheck_interval, Duration::from_millis(500));
+        assert!(settings.wait.is_zero());
+        assert_eq!(failover(&[]).wait, Duration::from_secs(10));
+    }
 }
