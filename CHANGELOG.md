@@ -4,72 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
-
-### Added
-
-- Hybrid isolation (`TENANCY_ISOLATION=hybrid`, PostgreSQL). Each tenant is either **shared**,
-  with its rows in one database isolated by row-level security, or **dedicated**, with a database
-  of its own. The placement is stored in `data.tenancy_placement` and defaults to
-  `TENANCY_HYBRID_DEFAULT`. It comes with:
-  - a `Hybrid` bootstrapper;
-  - `TenancyBuilder::tenant_table` to declare the tenant tables;
-  - placement-aware provisioning, `tenants:migrate` / `tenants:rollback` and purge;
-  - `tenants:promote` (`tenancy::hybrid::promote`), which moves a shared tenant into its own
-    database and can be resumed after a failure.
-
-  Deleting shared rows refuses a role that bypasses row-level security, and refuses when a policy
-  table isn't declared.
-
-### Fixed
-
-- A job dispatched inside a tenant was written to the **tenant's** `jobs` table, which no worker
-  reads. The `database` queue driver resolves "the default connection" at push time, and inside a
-  tenant scope that is the tenant's. The provider now points every framework store that keeps
-  data in a database and names no connection at the central connection: queue jobs, failed jobs
-  and batches, the `database` cache store and its locks, `database` sessions, and feature flags.
-- `tenants:run --without-overlapping` with a `memory` or `discard` central cache store never
-  locked anything, because each run is its own process. It now refuses with an error.
-- `tenancy::testing::fresh_central` refused SQLite central databases (it read the `.sqlite`
-  extension as part of the name).
-- `Tenancy::run` and `Tenancy::central` copied the caller's future through several wrappers, so a
-  large future (an S3 call) overflowed a 2 MiB stack in debug builds. They now box it once.
-- Dropping a SQLite tenant database (purge, teardown) removed the `.sqlite` file but left its
-  `-wal` and `-shm` files, and the WAL can still hold the tenant's rows. All companion files are
-  now removed.
-- `cleanup_leftovers` treated a live test process of another user as dead (`kill -0` fails with
-  "Operation not permitted") and could drop its databases.
-
-### Changed
-
-- `WithoutOverlapping` documents that a release counts as a try, so jobs that use it need
-  `tries > 1`.
-- The docs state that purging a tenant with its own bucket empties the bucket and keeps it.
-
-### Tests
-
-- The database-per-tenant suite runs against PostgreSQL, MySQL and SQLite (file databases). It
-  covers isolation, the central store, provisioning with compensation, purge, every CLI command,
-  `tenants:rollback` (including the refusal without every down), `tenants:seed`, sync,
-  impersonation tokens and `cleanup_leftovers` (exact matches only, 8 near-misses kept).
-- `tests/process.rs` (no libtest harness) covers:
-  - `tenants:run` as real child processes;
-  - `--tenant-time` with the framework's injectable clock, in UTC, +05:30 and +09:00 tenants;
-  - `--without-overlapping` across processes;
-  - a real `queue:work` worker on the `database` driver (PostgreSQL) and on Redis: tenant jobs
-    with their config overrides, central restored between jobs, jobs without `InTenant` in
-    central, jobs of deleted tenants dropped, and `WithoutOverlapping` per tenant.
-- Real HTTP requests cover universal routes, `PreventAccessFromCentralDomains`, and
-  `/broadcasting/auth` with a signing connection: the matching tenant is allowed, while another
-  tenant and no tenant are denied.
-- S3 against MinIO covers the tenant prefix (`tenants/1` vs `tenants/10`), a tenant's own bucket,
-  the bucket guards, and purge.
-- `scripts/test-services.sh` starts throwaway MySQL, Redis and MinIO servers as user processes.
-  `TENANCY_TEST_STRICT=1` turns skips into failures. A GitHub Actions workflow runs the strict
-  suite against service containers; it has not run yet.
-- A real `schedule:run` starts a registered `PerTenant` command line for every tenant.
-
-## [0.1.0] - 2026-12-13
+## [0.1.0] - 2026-12-14
 
 ### Added
 
@@ -126,3 +61,64 @@ All notable changes to this project are documented here. The format follows
   - cleanup of leftovers by exact pattern;
   - `with_test_tenant`.
 - A minimal example application.
+
+- Hybrid isolation (`TENANCY_ISOLATION=hybrid`, PostgreSQL). Each tenant is either **shared**,
+  with its rows in one database isolated by row-level security, or **dedicated**, with a database
+  of its own. The placement is stored in `data.tenancy_placement` and defaults to
+  `TENANCY_HYBRID_DEFAULT`. It comes with:
+  - a `Hybrid` bootstrapper;
+  - `TenancyBuilder::tenant_table` to declare the tenant tables;
+  - placement-aware provisioning, `tenants:migrate` / `tenants:rollback` and purge;
+  - `tenants:promote` (`tenancy::hybrid::promote`), which moves a shared tenant into its own
+    database and can be resumed after a failure.
+
+  Deleting shared rows refuses a role that bypasses row-level security, and refuses when a policy
+  table isn't declared.
+
+### Fixed before the first release
+
+- A job dispatched inside a tenant was written to the **tenant's** `jobs` table, which no worker
+  reads. The `database` queue driver resolves "the default connection" at push time, and inside a
+  tenant scope that is the tenant's. The provider now points every framework store that keeps
+  data in a database and names no connection at the central connection: queue jobs, failed jobs
+  and batches, the `database` cache store and its locks, `database` sessions, and feature flags.
+- `tenants:run --without-overlapping` with a `memory` or `discard` central cache store never
+  locked anything, because each run is its own process. It now refuses with an error.
+- `tenancy::testing::fresh_central` refused SQLite central databases (it read the `.sqlite`
+  extension as part of the name).
+- `Tenancy::run` and `Tenancy::central` copied the caller's future through several wrappers, so a
+  large future (an S3 call) overflowed a 2 MiB stack in debug builds. They now box it once.
+- Dropping a SQLite tenant database (purge, teardown) removed the `.sqlite` file but left its
+  `-wal` and `-shm` files, and the WAL can still hold the tenant's rows. All companion files are
+  now removed.
+- `cleanup_leftovers` treated a live test process of another user as dead (`kill -0` fails with
+  "Operation not permitted") and could drop its databases.
+
+### Changed
+
+- `WithoutOverlapping` documents that a release counts as a try, so jobs that use it need
+  `tries > 1`.
+- The docs state that purging a tenant with its own bucket empties the bucket and keeps it.
+
+### Tests
+
+- The database-per-tenant suite runs against PostgreSQL, MySQL and SQLite (file databases). It
+  covers isolation, the central store, provisioning with compensation, purge, every CLI command,
+  `tenants:rollback` (including the refusal without every down), `tenants:seed`, sync,
+  impersonation tokens and `cleanup_leftovers` (exact matches only, 8 near-misses kept).
+- `tests/process.rs` (no libtest harness) covers:
+  - `tenants:run` as real child processes;
+  - `--tenant-time` with the framework's injectable clock, in UTC, +05:30 and +09:00 tenants;
+  - `--without-overlapping` across processes;
+  - a real `queue:work` worker on the `database` driver (PostgreSQL) and on Redis: tenant jobs
+    with their config overrides, central restored between jobs, jobs without `InTenant` in
+    central, jobs of deleted tenants dropped, and `WithoutOverlapping` per tenant.
+- Real HTTP requests cover universal routes, `PreventAccessFromCentralDomains`, and
+  `/broadcasting/auth` with a signing connection: the matching tenant is allowed, while another
+  tenant and no tenant are denied.
+- S3 against MinIO covers the tenant prefix (`tenants/1` vs `tenants/10`), a tenant's own bucket,
+  the bucket guards, and purge.
+- `scripts/test-services.sh` starts throwaway MySQL, Redis and MinIO servers as user processes.
+  `TENANCY_TEST_STRICT=1` turns skips into failures. A GitHub Actions workflow runs the strict
+  suite against service containers; it has not run yet.
+- A real `schedule:run` starts a registered `PerTenant` command line for every tenant.
