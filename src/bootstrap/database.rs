@@ -72,14 +72,18 @@ pub fn template_config(
         .map(str::to_owned)
         .or_else(|| tenancy.config().database.template_connection.clone())
         .unwrap_or_else(|| tenancy.central_connection());
-    laravel::config()
+    let config = laravel::config()
         .section::<Database>()
         .connections
         .get(&name)
         .cloned()
         .ok_or_else(|| {
             TenancyError::Config(format!("the template connection `{name}` isn't defined"))
-        })
+        })?;
+    // With failover, writes (and admin work: provisioning, migrations) go to the elected primary.
+    let cluster = tenancy.replicas().cluster();
+    cluster.configure(tenancy);
+    Ok(cluster.redirect(config))
 }
 
 /// Which SQL dialect a connection config speaks, from its source.

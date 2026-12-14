@@ -30,9 +30,12 @@
 //! provisioning, promotion and synced-resource reads always use the primary (see
 //! [`on_primary`]).
 //!
-//! Lag is measured on PostgreSQL only. A replica whose WAL receiver is disconnected reports the
-//! lag of what it received, so pair `TENANCY_REPLICA_MAX_LAG` with monitoring of the replication
-//! link itself. SQLite connections ignore replicas.
+//! On PostgreSQL a replica is also taken out when it isn't streaming from the primary while the
+//! primary answers (it would serve ever older data with a lag of zero), and when it isn't in
+//! recovery at all (a promoted server listed as a replica). While the primary is down, replicas
+//! keep serving reads. Primary failover lives in [`tenancy::cluster`](crate::cluster).
+//!
+//! Lag is measured on PostgreSQL only. SQLite connections ignore replicas.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -269,9 +272,43 @@ const LAG_SQL: &str = "SELECT (CASE \
     WHEN pg_last_wal_receive_lsn() IS NOT NULL \
          AND pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() THEN 0 \
     ELSE COALESCE(EXTRACT(EPOCH FROM (clock_timestamp() - pg_last_xact_replay_timestamp())), 0) \
-    END)::float8 AS lag";
+    END)::float8 AS lag, \
+    pg_is_in_recovery() AS standby, \
+    (SELECT pid FROM pg_stat_wal_receiver LIMIT 1) AS receiver_pid, \
+    (SELECT status FROM pg_stat_wal_receiver LIMIT 1)::text AS receiver";
 
-async fn probe(target: &Target, timeout: Duration) -> Probe {
+/// What a replica check saw besides the lag (PostgreSQL).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// In recovery.
+    pub standby: bool,
+    /// Streaming from its primary: `None` when the role can't tell (it sees the receiver's pid
+    /// only; grant `pg_read_all_stats` for the state).
+    pub streaming: Option<bool>,
+}
+
+/// One probe's raw outcome: the lag and recovery state, or why it didn't answer.
+type Seen = std::result::Result<(Option<Duration>, Option<Recovery>), String>;
+
+/// Turn what a replica check saw into a pass or a failure: a server out of recovery that isn't
+/// the elected primary, or one that doesn't stream while the primary answers, fails.
+fn judge(seen: Seen, primary_reachable: Option<bool>, is_primary: bool) -> Probe {
+    let (lag, recovery) = seen?;
+    match recovery {
+        Some(recovery) if !recovery.standby && !is_primary => {
+            Err("is a primary, not a replica (promoted?)".into())
+        }
+        Some(Recovery {
+            standby: true,
+            streaming: Some(false),
+        }) if primary_reachable == Some(true) => {
+            Err("isn't streaming from the primary, which is up".into())
+        }
+        _ => Ok(lag),
+    }
+}
+
+async fn probe(target: &Target, timeout: Duration) -> Seen {
     let connection = laravel::db::manager()
         .connect(target.config.clone())
         .map_err(|error| error.to_string())?;
@@ -287,12 +324,24 @@ async fn probe(target: &Target, timeout: Duration) -> Probe {
         Ok(Ok(row)) => match target.dialect {
             Dialect::Postgres => {
                 let seconds = row
+                    .as_ref()
                     .and_then(|row| row.try_get::<f64>("lag").ok())
                     .unwrap_or(0.0)
                     .max(0.0);
-                Ok(Some(Duration::from_secs_f64(seconds)))
+                let recovery = row.as_ref().and_then(|row| {
+                    let standby = row.try_get::<bool>("standby").ok()?;
+                    let pid = row.try_get::<Option<i32>>("receiver_pid").ok().flatten();
+                    let status = row.try_get::<Option<String>>("receiver").ok().flatten();
+                    let streaming = match (pid, status) {
+                        (_, Some(status)) => Some(status == "streaming"),
+                        (Some(_), None) => None,
+                        (None, None) => Some(false),
+                    };
+                    Some(Recovery { standby, streaming })
+                });
+                Ok((Some(Duration::from_secs_f64(seconds)), recovery))
             }
-            _ => Ok(None),
+            _ => Ok((None, None)),
         },
     }
 }
@@ -333,6 +382,7 @@ fn probe_config(
 /// Tracks replica health for one [`Tenancy`] and picks each tenant pool's replicas.
 pub struct ReplicaMonitor {
     settings: ReplicaSettings,
+    cluster: crate::cluster::Cluster,
     maintenance_database: String,
     targets: Mutex<BTreeMap<String, Target>>,
     statuses: Mutex<HashMap<String, ReplicaStatus>>,
@@ -364,9 +414,11 @@ impl ReplicaMonitor {
     /// A monitor with `settings`, checking PostgreSQL replicas against `maintenance_database`.
     #[must_use]
     pub fn new(settings: ReplicaSettings, maintenance_database: impl Into<String>) -> Self {
+        let maintenance_database = maintenance_database.into();
         Self {
+            cluster: crate::cluster::Cluster::new(settings.clone(), maintenance_database.clone()),
             settings,
-            maintenance_database: maintenance_database.into(),
+            maintenance_database,
             targets: Mutex::new(BTreeMap::new()),
             statuses: Mutex::new(HashMap::new()),
             current: Mutex::new(HashMap::new()),
@@ -379,6 +431,12 @@ impl ReplicaMonitor {
     #[must_use]
     pub fn settings(&self) -> &ReplicaSettings {
         &self.settings
+    }
+
+    /// The primary and its failover. See [`tenancy::cluster`](crate::cluster).
+    #[must_use]
+    pub fn cluster(&self) -> &crate::cluster::Cluster {
+        &self.cluster
     }
 
     fn lock_targets(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Target>> {
@@ -552,6 +610,8 @@ impl ReplicaMonitor {
             .map(|(key, target)| (key.clone(), target.clone()))
             .collect();
         let shared = self.shared_store();
+        // The primary first: replica health depends on whether it answers.
+        self.cluster.refresh(shared.as_ref(), force).await;
         futures::future::join_all(
             targets
                 .iter()
@@ -603,7 +663,11 @@ impl ReplicaMonitor {
                 Err(error) => warn_shared(&error),
             }
         }
-        let outcome = probe(target, self.settings.check_timeout).await;
+        let seen = probe(target, self.settings.check_timeout).await;
+        let is_primary = self.cluster.primary().is_some_and(|primary| {
+            primary == crate::cluster::normalize(key, crate::cluster::port_of_key(&primary))
+        });
+        let outcome = judge(seen, self.cluster.primary_reachable(), is_primary);
         let status = transition(&self.settings, key, previous.as_ref(), outcome);
         if previous.as_ref().map(|previous| previous.up) != Some(status.up) {
             if status.up {
@@ -626,7 +690,7 @@ impl ReplicaMonitor {
     }
 
     /// The central cache store, when it is shared between processes and sharing is on.
-    fn shared_store(&self) -> Option<laravel::cache::Repository> {
+    pub(crate) fn shared_store(&self) -> Option<laravel::cache::Repository> {
         if !self.settings.shared_state || crate::cache::central_store_unshared().is_some() {
             return None;
         }
@@ -684,15 +748,40 @@ fn route_for(
     database: Option<&str>,
 ) -> Result<Route, TenancyError> {
     let monitor = tenancy.replicas();
+    let cluster = monitor.cluster();
+    cluster.configure(tenancy);
+    // After a failover the pools are named after the primary, so the old ones are retired.
+    let family = match cluster.redirect_address() {
+        Some(primary) => format!("{family}_p{}", fingerprint(&[primary])),
+        None => family.to_owned(),
+    };
+    let family = family.as_str();
     let primary = |config| Route {
         name: family.to_owned(),
         config,
         replicas: Vec::new(),
     };
+    if cluster.settings().mode != crate::config::FailoverMode::Off {
+        monitor.refresh_if_due();
+    }
     if is_primary_only() {
         return Ok(primary(config));
     }
-    let replicas = replicas_of(monitor.settings(), tenant);
+    let mut replicas = replicas_of(monitor.settings(), tenant);
+    if !tenant.data.contains_key(keys::READ_HOSTS)
+        && let Some(members) = cluster.read_members()
+    {
+        replicas = members
+            .iter()
+            .filter_map(|key| Replica::parse(key))
+            .collect();
+    }
+    if let Some(primary) = cluster.primary() {
+        replicas.retain(|replica| {
+            crate::cluster::normalize(&replica.key, crate::cluster::port_of_key(&primary))
+                != primary
+        });
+    }
     if replicas.is_empty() || dialect(&config)? == Dialect::Sqlite {
         return Ok(primary(config));
     }
@@ -849,6 +938,44 @@ mod tests {
             &route.config.read.as_ref().unwrap().hosts[2],
             Host::Url(u) if u == "postgres://u:p@c/whatever"
         ));
+    }
+
+    #[test]
+    fn replicas_that_lost_their_primary_or_were_promoted_fail() {
+        let lag = Some(Duration::ZERO);
+        let streaming = |streaming| {
+            Ok((
+                lag,
+                Some(Recovery {
+                    standby: true,
+                    streaming,
+                }),
+            ))
+        };
+        assert!(judge(streaming(Some(true)), Some(true), false).is_ok());
+        let cut_off = judge(streaming(Some(false)), Some(true), false).unwrap_err();
+        assert!(cut_off.contains("streaming"), "{cut_off}");
+        assert!(
+            judge(streaming(Some(false)), Some(false), false).is_ok(),
+            "with the primary down, replicas keep serving reads"
+        );
+        assert!(
+            judge(streaming(None), Some(true), false).is_ok(),
+            "the role can't tell"
+        );
+        let promoted = Ok((
+            lag,
+            Some(Recovery {
+                standby: false,
+                streaming: Some(false),
+            }),
+        ));
+        assert!(judge(promoted.clone(), Some(true), false).is_err());
+        assert!(
+            judge(promoted, Some(true), true).is_ok(),
+            "the elected primary"
+        );
+        assert!(judge(Err("refused".into()), None, false).is_err());
     }
 
     #[test]

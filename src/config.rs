@@ -221,6 +221,87 @@ pub struct ReplicaSettings {
     /// Share replica health and coordinate checks through the central cache store when it is
     /// shared between processes, such as Redis (`TENANCY_REPLICA_SHARED_STATE`, default true).
     pub shared_state: bool,
+    /// Primary failover. See [`tenancy::cluster`](crate::cluster).
+    pub failover: FailoverSettings,
+}
+
+/// What the package does when the primary changes or fails. PostgreSQL only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailoverMode {
+    /// Writes always go to the template connection's host (the default).
+    Off,
+    /// Find the primary among the configured servers on every check and send writes there, so a
+    /// failover done by something else (Patroni, a managed service, a person) is followed.
+    Follow,
+    /// [`Follow`](Self::Follow), and promote the most up-to-date replica when the primary has
+    /// failed `TENANCY_FAILOVER_AFTER` checks in a row and no replica still streams from it.
+    /// Needs a shared central cache store (Redis or the database), so only one process promotes.
+    Auto,
+}
+
+/// When the preferred primary is back as a caught-up replica after a failover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailbackMode {
+    /// Keep the promoted server as the primary; switch back with `tenants:db-switchover`.
+    Manual,
+    /// Switch back automatically once the preferred primary has streamed and caught up for
+    /// `TENANCY_REPLICA_RISE` checks in a row. Writes pause for the switch.
+    Auto,
+}
+
+/// Primary failover settings. PostgreSQL only.
+#[derive(Debug, Clone)]
+pub struct FailoverSettings {
+    /// `TENANCY_FAILOVER`: `off` (default), `follow` or `auto`.
+    pub mode: FailoverMode,
+    /// The preferred primary, as `host` or `host:port` (`TENANCY_PRIMARY_HOST`). `None`: the
+    /// template connection's host. The cluster is this server plus `TENANCY_READ_HOSTS`.
+    pub primary_host: Option<String>,
+    /// Failed checks of the primary in a row before a replica is promoted
+    /// (`TENANCY_FAILOVER_AFTER`, default 3).
+    pub after: u32,
+    /// The most WAL, in bytes, a replica may be missing compared with the last position seen on
+    /// the primary and still be promoted (`TENANCY_FAILOVER_MAX_DATA_LOSS`). `None`: any.
+    pub max_data_loss: Option<u64>,
+    /// `TENANCY_FAILBACK`: `manual` (default) or `auto`.
+    pub failback: FailbackMode,
+    /// Make a primary that lost the election read-only and end its client sessions
+    /// (`TENANCY_FAILOVER_FENCE`, default true).
+    pub fence: bool,
+    /// After a promotion, point the other replicas at the new primary
+    /// (`TENANCY_FAILOVER_REPOINT_REPLICAS`, default true).
+    pub repoint_replicas: bool,
+    /// The role the cluster is checked, promoted and fenced with (`TENANCY_CLUSTER_USERNAME`).
+    /// `None`: the template connection's. Needs `pg_promote`, `ALTER SYSTEM` and
+    /// `pg_read_all_stats` rights; a superuser has them all.
+    pub username: Option<String>,
+    /// Its password (`TENANCY_CLUSTER_PASSWORD`).
+    pub password: Option<String>,
+    /// More connections to point at the new primary, besides the central and template ones
+    /// (`TENANCY_FAILOVER_CONNECTIONS`, comma-separated names). Only connections whose host is
+    /// one of the cluster's servers are changed.
+    pub connections: Vec<String>,
+    /// How long a promotion or switchover waits for replay to catch up and for the promotion
+    /// itself (`TENANCY_FAILOVER_TIMEOUT`, seconds, default 30).
+    pub timeout: Duration,
+}
+
+impl Default for FailoverSettings {
+    fn default() -> Self {
+        Self {
+            mode: FailoverMode::Off,
+            primary_host: None,
+            after: 3,
+            max_data_loss: None,
+            failback: FailbackMode::Manual,
+            fence: true,
+            repoint_replicas: true,
+            username: None,
+            password: None,
+            connections: Vec::new(),
+            timeout: Duration::from_secs(30),
+        }
+    }
 }
 
 impl Default for ReplicaSettings {
@@ -234,6 +315,7 @@ impl Default for ReplicaSettings {
             rise: 2,
             fall: 1,
             shared_state: true,
+            failover: FailoverSettings::default(),
         }
     }
 }
@@ -380,6 +462,7 @@ impl TenancyConfig {
         if let Some(concurrency) = env.get("TENANCY_CONCURRENCY") {
             config.concurrency = concurrency;
         }
+        failover_from_env(&mut config.replicas.failover, env);
         config.signing_key = env
             .get("TENANCY_SIGNING_KEY")
             .or_else(|| env.get("APP_KEY"));
@@ -393,6 +476,46 @@ impl TenancyConfig {
         self.central_domains
             .iter()
             .any(|central| crate::model::normalize_host(central) == host)
+    }
+}
+
+fn failover_from_env(failover: &mut FailoverSettings, env: &Env) {
+    if let Some(mode) = env.get::<String>("TENANCY_FAILOVER") {
+        failover.mode = match mode.trim().to_ascii_lowercase().as_str() {
+            "follow" => FailoverMode::Follow,
+            "auto" | "on" | "true" | "1" => FailoverMode::Auto,
+            _ => FailoverMode::Off,
+        };
+    }
+    failover.primary_host = env
+        .get::<String>("TENANCY_PRIMARY_HOST")
+        .map(|host| host.trim().to_owned())
+        .filter(|host| !host.is_empty());
+    if let Some(after) = env.get::<u32>("TENANCY_FAILOVER_AFTER") {
+        failover.after = after.max(1);
+    }
+    failover.max_data_loss = env.get::<u64>("TENANCY_FAILOVER_MAX_DATA_LOSS");
+    if let Some(failback) = env.get::<String>("TENANCY_FAILBACK") {
+        failover.failback = match failback.trim().to_ascii_lowercase().as_str() {
+            "auto" | "on" | "true" | "1" => FailbackMode::Auto,
+            _ => FailbackMode::Manual,
+        };
+    }
+    if let Some(fence) = flag(env, "TENANCY_FAILOVER_FENCE") {
+        failover.fence = fence;
+    }
+    if let Some(repoint) = flag(env, "TENANCY_FAILOVER_REPOINT_REPLICAS") {
+        failover.repoint_replicas = repoint;
+    }
+    failover.username = env
+        .get::<String>("TENANCY_CLUSTER_USERNAME")
+        .filter(|name| !name.is_empty());
+    failover.password = env.get::<String>("TENANCY_CLUSTER_PASSWORD");
+    if let Some(connections) = env.get::<String>("TENANCY_FAILOVER_CONNECTIONS") {
+        failover.connections = split_list(&connections);
+    }
+    if let Some(timeout) = seconds(env, "TENANCY_FAILOVER_TIMEOUT") {
+        failover.timeout = timeout.max(Duration::from_secs(1));
     }
 }
 

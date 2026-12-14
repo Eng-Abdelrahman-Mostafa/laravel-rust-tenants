@@ -16,6 +16,7 @@ pub mod admin;
 pub mod bootstrap;
 pub mod broadcast;
 pub mod cache;
+pub mod cluster;
 pub mod commands;
 pub mod config;
 mod context;

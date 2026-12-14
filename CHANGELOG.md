@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Primary failover for PostgreSQL (`TENANCY_FAILOVER`):
+  - `follow` finds the primary among the configured servers (`TENANCY_PRIMARY_HOST` plus
+    `TENANCY_READ_HOSTS`) and sends writes there: tenant pools, provisioning, migrations, and the
+    central and template connections;
+  - `auto` also promotes the replica with the most WAL after `TENANCY_FAILOVER_AFTER` failed
+    checks, once across processes (a lock in the shared central cache store), never while a
+    replica still streams from the old primary, and within `TENANCY_FAILOVER_MAX_DATA_LOSS`;
+    the other replicas are pointed at the new primary;
+  - a primary that loses the election is fenced (read-only, sessions ended) and never written to;
+  - `tenants:cluster`, `tenants:cluster:switchover` (failback without losing writes, also
+    automatic with `TENANCY_FAILBACK=auto`) and `tenants:cluster:rejoin` (`pg_rewind`, or a fresh
+    copy when the WAL is gone);
+  - cluster checks on a timer in every process.
+
+### Fixed
+
+- A replica that stopped streaming from a primary that is up is taken out of rotation; before, it
+  reported a lag of zero and kept serving stale reads.
+- A server listed as a replica but out of recovery (promoted) is taken out of rotation.
+
+### Tests
+
+- A real primary and two streaming replicas: an outside promotion followed and the old primary
+  fenced and re-copied; a partition that must not promote; the primary killed and exactly one
+  replica promoted by two monitors through Redis; the other replica following it; the old
+  primary rewound and switched back to without losing a write.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
