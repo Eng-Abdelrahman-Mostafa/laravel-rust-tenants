@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.3.0] - 2026-12-14
 
+0.2.0 was never published to crates.io; its changes ship in this release.
+
 ### Added
 
 - Primary failover for PostgreSQL (`TENANCY_FAILOVER`):
