@@ -1,5 +1,10 @@
 # laravel-rust-tenants
 
+[![crates.io](https://img.shields.io/crates/v/laravel-rust-tenants.svg)](https://crates.io/crates/laravel-rust-tenants)
+[![docs.rs](https://img.shields.io/docsrs/laravel-rust-tenants)](https://docs.rs/laravel-rust-tenants)
+[![CI](https://github.com/Eng-Abdelrahman-Mostafa/laravel-rust-tenants/actions/workflows/ci.yml/badge.svg)](https://github.com/Eng-Abdelrahman-Mostafa/laravel-rust-tenants/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Multi-tenancy for [Laravel Rust](https://github.com/laravel/rust-framework) applications: one codebase,
 many tenants, each with its own database (or schema, or row-level-security slice), cache namespace,
 files, configuration and log context.
@@ -90,9 +95,15 @@ crates.io.
 
 ## Installation
 
+```sh
+cargo add laravel-rust-tenants
+```
+
+or, in `Cargo.toml`, with the features you need:
+
 ```toml
 [dependencies]
-laravel-rust-tenants = { git = "https://github.com/Eng-Abdelrahman-Mostafa/laravel-rust-tenants" }
+laravel-rust-tenants = { version = "0.1", features = ["postgres"] }
 ```
 
 The crate needs `laravel-rust` 0.3 and Rust 1.99 or later.
@@ -548,10 +559,14 @@ cargo clippy --all-targets --all-features -- -D warnings
 - `tests/process.rs` has no libtest harness: the binary is both the test driver and the
   application that `tenants:run` and `queue:work` start as child processes.
 
-`.github/workflows/ci.yml` runs the strict suite against PostgreSQL, MySQL, Redis and MinIO service
-containers. It has not run yet: GitHub hasn't started its jobs, for account billing reasons. Every
-result above comes from local runs: PostgreSQL 18, MySQL 26.7, Redis 8.6 and MinIO on macOS, as
-user processes started by `scripts/test-services.sh`.
+`.github/workflows/ci.yml` runs on every push and pull request:
+- **lint:** formatting and clippy, with all features and with each database feature alone;
+- **test:** the strict suite against PostgreSQL 17, MySQL 8.4 and Redis 7 service containers, plus
+  MinIO built from source (MinIO no longer publishes images or binaries), then the default suite
+  with no services.
+
+The suite also runs locally on macOS (PostgreSQL 18, MySQL 26.7, Redis 8.6 and MinIO, as user
+processes started by `scripts/test-services.sh`).
 
 ## Differences from stancl/tenancy
 
