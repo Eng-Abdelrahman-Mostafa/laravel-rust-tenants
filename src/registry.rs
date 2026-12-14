@@ -5,6 +5,12 @@
 //! `max_open` and unregisters the least recently used *idle* one to make room. A connection is
 //! idle when no [`Lease`] for it is alive; leases live in tenant scopes, so a tenant that is in the
 //! middle of a request is never evicted from under it.
+//!
+//! A connection can belong to a **family**: the variants of one tenant connection that read
+//! replicas create (`tenancy_db_7_r1a2b3c4d`, one per set of healthy replicas, under the family
+//! `tenancy_db_7`). [`retire`](ConnectionRegistry::retire) closes a superseded variant as soon as
+//! its last lease ends, and [`forget_family`](ConnectionRegistry::forget_family) closes every
+//! variant of a tenant connection.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -42,6 +48,8 @@ impl PoolBackend for DatabaseManagerBackend {
 struct Entry {
     last_used: u64,
     leases: usize,
+    family: Option<String>,
+    retired: bool,
 }
 
 #[derive(Debug, Default)]
@@ -107,6 +115,31 @@ impl ConnectionRegistry {
         name: &str,
         make: impl FnOnce() -> ConnectionConfig,
     ) -> Result<Lease, TenancyError> {
+        self.acquire_with(name, None, make)
+    }
+
+    /// [`acquire`](Self::acquire) a variant of the connection `family`, such as one routed to a
+    /// set of read replicas. [`forget_family`](Self::forget_family) closes it with the family.
+    ///
+    /// # Errors
+    ///
+    /// As [`acquire`](Self::acquire).
+    pub fn acquire_variant(
+        &self,
+        family: &str,
+        name: &str,
+        make: impl FnOnce() -> ConnectionConfig,
+    ) -> Result<Lease, TenancyError> {
+        let family = (family != name).then(|| family.to_owned());
+        self.acquire_with(name, family, make)
+    }
+
+    fn acquire_with(
+        &self,
+        name: &str,
+        family: Option<String>,
+        make: impl FnOnce() -> ConnectionConfig,
+    ) -> Result<Lease, TenancyError> {
         let mut evict = Vec::new();
         {
             let mut state = self.state();
@@ -115,6 +148,8 @@ impl ConnectionRegistry {
             if let Some(entry) = state.entries.get_mut(name) {
                 entry.leases += 1;
                 entry.last_used = tick;
+                // A variant that comes back into use (the replicas recovered) stays open.
+                entry.retired = false;
                 return Ok(self.lease(name));
             }
             while state.entries.len() >= self.inner.max_open {
@@ -150,6 +185,8 @@ impl ConnectionRegistry {
                 Entry {
                     last_used: tick,
                     leases: 1,
+                    family,
+                    retired: false,
                 },
             );
         }
@@ -168,13 +205,77 @@ impl ConnectionRegistry {
     }
 
     fn release(&self, name: &str) {
-        let mut state = self.state();
-        state.tick += 1;
-        let tick = state.tick;
-        if let Some(entry) = state.entries.get_mut(name) {
-            entry.leases = entry.leases.saturating_sub(1);
-            entry.last_used = tick;
+        let close = {
+            let mut state = self.state();
+            state.tick += 1;
+            let tick = state.tick;
+            let close = match state.entries.get_mut(name) {
+                Some(entry) => {
+                    entry.leases = entry.leases.saturating_sub(1);
+                    entry.last_used = tick;
+                    entry.leases == 0 && entry.retired
+                }
+                None => false,
+            };
+            if close {
+                state.entries.remove(name);
+            }
+            close
+        };
+        if close {
+            self.inner.backend.unregister(name);
         }
+    }
+
+    /// Close `name` now if it is idle, otherwise as soon as its last lease ends. Returns whether
+    /// it was closed now.
+    pub fn retire(&self, name: &str) -> bool {
+        let removed = {
+            let mut state = self.state();
+            match state.entries.get_mut(name) {
+                Some(entry) if entry.leases == 0 => state.entries.remove(name).is_some(),
+                Some(entry) => {
+                    entry.retired = true;
+                    false
+                }
+                None => false,
+            }
+        };
+        if removed {
+            self.inner.backend.unregister(name);
+        }
+        removed
+    }
+
+    /// [`retire`](Self::retire) `family` and every variant of it. Returns how many were closed
+    /// now; the leased ones close when their last lease ends.
+    pub fn forget_family(&self, family: &str) -> usize {
+        let names: Vec<String> = {
+            let state = self.state();
+            state
+                .entries
+                .iter()
+                .filter(|(name, entry)| {
+                    name.as_str() == family || entry.family.as_deref() == Some(family)
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        names.iter().filter(|name| self.retire(name)).count()
+    }
+
+    /// The open variants of `family` (not the family's own name), sorted.
+    #[must_use]
+    pub fn variants(&self, family: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .state()
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.family.as_deref() == Some(family))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
     }
 
     /// Unregister `name` now, if it is idle. Use after a tenant's database settings change or the
@@ -355,5 +456,43 @@ mod tests {
         drop(a);
         assert!(registry.forget("a"));
         assert_eq!(registry.open(), 0);
+    }
+
+    #[test]
+    fn retired_variants_close_on_their_last_release() {
+        let (registry, recorder) = registry(5, OnRegistryFull::Overflow);
+        let old = registry.acquire_variant("t_1", "t_1_ra", config).unwrap();
+        drop(registry.acquire_variant("t_1", "t_1_rb", config).unwrap());
+        assert!(!registry.retire("t_1_ra"), "leased: closes later");
+        assert!(registry.is_open("t_1_ra"));
+        drop(old);
+        assert!(!registry.is_open("t_1_ra"), "closed on its last release");
+        assert_eq!(registry.variants("t_1"), ["t_1_rb"]);
+
+        // Coming back into use cancels a retirement.
+        let again = registry.acquire_variant("t_1", "t_1_rb", config).unwrap();
+        registry.retire("t_1_rb");
+        drop(registry.acquire_variant("t_1", "t_1_rb", config).unwrap());
+        drop(again);
+        assert!(registry.is_open("t_1_rb"));
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            vec!["+t_1_ra", "+t_1_rb", "-t_1_ra"]
+        );
+    }
+
+    #[test]
+    fn forget_family_closes_every_variant_and_no_lookalikes() {
+        let (registry, _) = registry(10, OnRegistryFull::Overflow);
+        drop(registry.acquire("t_1", config).unwrap());
+        drop(registry.acquire_variant("t_1", "t_1_ra", config).unwrap());
+        let leased = registry.acquire_variant("t_1", "t_1_rb", config).unwrap();
+        drop(registry.acquire("t_12", config).unwrap());
+        drop(registry.acquire_variant("t_12", "t_12_ra", config).unwrap());
+        assert_eq!(registry.forget_family("t_1"), 2);
+        assert!(registry.is_open("t_1_rb"), "leased until released");
+        drop(leased);
+        assert!(!registry.is_open("t_1_rb"));
+        assert!(registry.is_open("t_12") && registry.is_open("t_12_ra"));
     }
 }

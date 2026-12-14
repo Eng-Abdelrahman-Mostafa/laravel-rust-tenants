@@ -322,7 +322,7 @@ impl DatabaseAdmin {
             database::schema_connection_name(tenant),
             database::rls_connection_name(tenant),
         ] {
-            registry.forget(&name);
+            registry.forget_family(&name);
         }
     }
 }

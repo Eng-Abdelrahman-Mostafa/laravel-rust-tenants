@@ -35,6 +35,7 @@ pub mod purge;
 pub mod queue;
 pub mod rate_limit;
 pub mod registry;
+pub mod replicas;
 pub mod resolver;
 pub mod rls;
 pub mod runner;

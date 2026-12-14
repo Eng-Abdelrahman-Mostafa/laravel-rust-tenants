@@ -28,6 +28,7 @@ struct Inner {
     schema: crate::migrate::TenantSchema,
     bootstrappers: Vec<Arc<dyn Bootstrapper>>,
     registry: ConnectionRegistry,
+    replicas: Arc<crate::replicas::ReplicaMonitor>,
     central_connection: OnceLock<String>,
     default_resolver: OnceLock<Arc<dyn crate::resolver::Resolver>>,
 }
@@ -187,8 +188,13 @@ impl TenancyBuilder {
         {
             let _ = central_connection.set(name);
         }
+        let replicas = Arc::new(crate::replicas::ReplicaMonitor::new(
+            self.config.replicas.clone(),
+            self.config.database.maintenance_database.clone(),
+        ));
         Tenancy {
             inner: Arc::new(Inner {
+                replicas,
                 config: self.config,
                 schema: self.schema,
                 bootstrappers: self.bootstrappers,
@@ -235,6 +241,27 @@ impl Tenancy {
     #[must_use]
     pub fn registry(&self) -> &ConnectionRegistry {
         &self.inner.registry
+    }
+
+    /// Read-replica health and routing. See [`tenancy::replicas`](crate::replicas).
+    #[must_use]
+    pub fn replicas(&self) -> &Arc<crate::replicas::ReplicaMonitor> {
+        &self.inner.replicas
+    }
+
+    /// [`run`](Self::run) with every read going to the primary, never a replica. Use it where a
+    /// lagging replica would be wrong: read-then-write flows, admin tasks, right after
+    /// provisioning.
+    ///
+    /// # Errors
+    ///
+    /// As [`run`](Self::run).
+    pub async fn run_on_primary<F: Future>(
+        &self,
+        tenant: impl Into<Arc<Tenant>>,
+        future: F,
+    ) -> Result<F::Output> {
+        crate::replicas::on_primary(self.run(tenant, future)).await
     }
 
     /// The names of the bootstrappers, in order.

@@ -95,6 +95,17 @@ jobs:
           exit 1
       - name: Install pg_isready
         run: command -v pg_isready || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+      # The replica test runs its own primary and streaming replica (initdb + pg_basebackup) as
+      # plain processes; the service container can't be base-backed up from the runner.
+      - name: Find the PostgreSQL server binaries
+        run: |
+          dir="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1)"
+          if [ -z "$dir" ] || [ ! -x "$dir/initdb" ]; then
+            sudo apt-get update && sudo apt-get install -y postgresql
+            dir="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"
+          fi
+          "$dir/initdb" --version
+          echo "TENANCY_TEST_PG_BINDIR=$dir" >> "$GITHUB_ENV"
       - run: cargo test --all-features
       - name: Default features, no services (the optional suites skip)
         env:

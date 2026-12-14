@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-14
+
+### Added
+
+- Read replicas for tenant connections, in every isolation mode:
+  - default replicas (`TENANCY_READ_HOSTS`) and per-tenant ones (`data.tenancy_read_hosts`);
+  - URL entries pointed at the tenant's own database under database per tenant;
+  - health checks with a timeout and, on PostgreSQL, replication lag
+    (`TENANCY_REPLICA_MAX_LAG`), with rise/fall hysteresis;
+  - failover to the primary when no replica is healthy (`TENANCY_REPLICA_FALLBACK`);
+  - a pool per set of healthy replicas, so a change never cuts off running queries; the
+    superseded pool closes when its last scope ends;
+  - health shared and checks coordinated through the central cache store when it is shared
+    (Redis, database);
+  - the `tenants:replicas` command;
+  - `Tenancy::run_on_primary` and `replicas::on_primary`.
+- `ConnectionRegistry::acquire_variant`, `retire`, `forget_family` and `variants`.
+
+### Changed
+
+- Migrations, seeders, rollbacks, provisioning steps and synced-resource reads always use the
+  primary.
+- `DatabaseAdmin::close_pools` closes every variant of a tenant's connections.
+
+### Tests
+
+- A real PostgreSQL primary and streaming replica built with `initdb` and `pg_basebackup`: the
+  replica is killed, restarted and rejoins, and lags past the limit; per-tenant overrides and URL
+  entries; shared health between two monitors through Redis. CI runs it too.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

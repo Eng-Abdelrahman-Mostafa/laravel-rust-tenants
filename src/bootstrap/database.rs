@@ -5,6 +5,9 @@
 //! (copied from a template connection) and make it the scope's default connection, so raw queries,
 //! the query builder and models all follow the tenant. The registry's lease keeps the pool open
 //! while the scope runs.
+//!
+//! With read replicas configured, the bootstrappers lease a variant of that connection that reads
+//! from the healthy replicas; see [`tenancy::replicas`](crate::replicas).
 
 use async_trait::async_trait;
 use laravel::config::database::{ConnectionConfig, Database, Source};
@@ -215,7 +218,9 @@ pub fn replace_url_database(url: &str, database: &str) -> Result<String, Tenancy
 fn pool_config(tenancy: &Tenancy, config: ConnectionConfig) -> ConnectionConfig {
     let mut config = config;
     config.max_connections = tenancy.config().database.tenant_pool_size.max(1);
-    // Tenant pools come and go; their connections shouldn't idle for long.
+    // The template's own read hosts serve the template's database; tenant replicas come from
+    // `TENANCY_READ_HOSTS` or the tenant's data instead (see `tenancy::replicas`), added on top
+    // of this primary-only config by the bootstrappers.
     config.read = None;
     config
 }
@@ -363,11 +368,15 @@ impl Bootstrapper for DatabasePerTenant {
     async fn bootstrap(&self, tenant: &Tenant, scope: &mut Scope) -> Result<()> {
         let tenancy = scope.tenancy().clone();
         let config = database_connection_config(&tenancy, tenant, self.template.as_deref())?;
-        let name = database_connection_name(tenant);
-        let lease = tenancy.registry().acquire(&name, || config)?;
-        scope.insert(lease);
-        scope.set_connection(name);
-        Ok(())
+        let database = database_name(&tenancy, tenant)?;
+        crate::replicas::lease_into(
+            &tenancy,
+            tenant,
+            scope,
+            &database_connection_name(tenant),
+            config,
+            Some(&database),
+        )
     }
 }
 
@@ -419,11 +428,14 @@ impl Bootstrapper for SchemaPerTenant {
         let tenancy = scope.tenancy().clone();
         let config =
             schema_connection_config(&tenancy, tenant, self.template.as_deref(), &self.shared)?;
-        let name = schema_connection_name(tenant);
-        let lease = tenancy.registry().acquire(&name, || config)?;
-        scope.insert(lease);
-        scope.set_connection(name);
-        Ok(())
+        crate::replicas::lease_into(
+            &tenancy,
+            tenant,
+            scope,
+            &schema_connection_name(tenant),
+            config,
+            None,
+        )
     }
 }
 
@@ -497,10 +509,14 @@ impl Bootstrapper for RowLevelSecurity {
         });
         if self.mode == RlsMode::SessionPool {
             let config = rls_connection_config(&tenancy, tenant, self.template.as_deref())?;
-            let name = rls_connection_name(tenant);
-            let lease = tenancy.registry().acquire(&name, || config)?;
-            scope.insert(lease);
-            scope.set_connection(name);
+            crate::replicas::lease_into(
+                &tenancy,
+                tenant,
+                scope,
+                &rls_connection_name(tenant),
+                config,
+                None,
+            )?;
         }
         Ok(())
     }
@@ -576,20 +592,19 @@ impl Bootstrapper for Hybrid {
             setting,
             tenant_id: tenant.id.to_string(),
         });
-        let (name, config) = match tenancy.placement_of(tenant) {
+        let (name, config, database) = match tenancy.placement_of(tenant) {
             Placement::Shared => (
                 rls_connection_name(tenant),
                 rls_connection_config(&tenancy, tenant, self.template.as_deref())?,
+                None,
             ),
             Placement::Dedicated => (
                 database_connection_name(tenant),
                 dedicated_connection_config(&tenancy, tenant, self.template.as_deref())?,
+                Some(database_name(&tenancy, tenant)?),
             ),
         };
-        let lease = tenancy.registry().acquire(&name, || config)?;
-        scope.insert(lease);
-        scope.set_connection(name);
-        Ok(())
+        crate::replicas::lease_into(&tenancy, tenant, scope, &name, config, database.as_deref())
     }
 }
 

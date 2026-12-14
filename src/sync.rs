@@ -229,7 +229,7 @@ pub async fn pull(
 ) -> Result<()> {
     synced.validate()?;
     let row = tenancy
-        .run(tenant.clone(), async {
+        .run_on_primary(tenant.clone(), async {
             read(&crate::db::connection()?, &synced.tenant_table, synced, key).await
         })
         .await??;

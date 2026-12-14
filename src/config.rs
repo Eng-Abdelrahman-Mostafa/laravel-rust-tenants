@@ -193,6 +193,51 @@ impl Default for StorageSettings {
     }
 }
 
+/// Read replicas of tenant connections. See [`tenancy::replicas`](crate::replicas).
+#[derive(Debug, Clone)]
+pub struct ReplicaSettings {
+    /// Replicas every tenant connection reads from (`TENANCY_READ_HOSTS`, comma-separated, as
+    /// `DB_READ_HOSTS`: `host`, `host:port`, or a URL). A tenant's `data.tenancy_read_hosts`
+    /// replaces them for that tenant. Empty: no replicas, reads go to the primary.
+    pub read_hosts: Vec<String>,
+    /// A replica further behind than this is taken out of rotation (`TENANCY_REPLICA_MAX_LAG`,
+    /// seconds). PostgreSQL only. `None`: lag isn't checked.
+    pub max_lag: Option<Duration>,
+    /// With no healthy replica, read from the primary (`TENANCY_REPLICA_FALLBACK`, default
+    /// true). When false, reads keep going to the configured replicas and fail while they're down.
+    pub fallback_to_primary: bool,
+    /// How often replicas are checked (`TENANCY_REPLICA_CHECK_INTERVAL`, seconds, default 5).
+    /// Zero turns the automatic checks off; call
+    /// [`ReplicaMonitor::check`](crate::replicas::ReplicaMonitor::check) yourself.
+    pub check_interval: Duration,
+    /// How long a check waits for a replica (`TENANCY_REPLICA_CHECK_TIMEOUT`, seconds, default 2).
+    pub check_timeout: Duration,
+    /// Passing checks in a row before a replica that was down is used again
+    /// (`TENANCY_REPLICA_RISE`, default 2).
+    pub rise: u32,
+    /// Failing checks in a row before a replica that was up is taken out
+    /// (`TENANCY_REPLICA_FALL`, default 1).
+    pub fall: u32,
+    /// Share replica health and coordinate checks through the central cache store when it is
+    /// shared between processes, such as Redis (`TENANCY_REPLICA_SHARED_STATE`, default true).
+    pub shared_state: bool,
+}
+
+impl Default for ReplicaSettings {
+    fn default() -> Self {
+        Self {
+            read_hosts: Vec::new(),
+            max_lag: None,
+            fallback_to_primary: true,
+            check_interval: Duration::from_secs(5),
+            check_timeout: Duration::from_secs(2),
+            rise: 2,
+            fall: 1,
+            shared_state: true,
+        }
+    }
+}
+
 /// The package's configuration section.
 #[derive(Debug, Clone)]
 pub struct TenancyConfig {
@@ -219,6 +264,8 @@ pub struct TenancyConfig {
     pub cache: CacheSettings,
     /// Storage isolation.
     pub storage: StorageSettings,
+    /// Read replicas of tenant connections.
+    pub replicas: ReplicaSettings,
     /// How long resolved hosts and keys stay in the in-process resolver cache (default 60s).
     pub resolver_cache_ttl: Duration,
     /// Default concurrency of tenant commands (`TENANCY_CONCURRENCY`, default 4).
@@ -242,6 +289,7 @@ impl Default for TenancyConfig {
             database: DatabaseSettings::default(),
             cache: CacheSettings::default(),
             storage: StorageSettings::default(),
+            replicas: ReplicaSettings::default(),
             resolver_cache_ttl: Duration::from_secs(60),
             concurrency: 4,
             signing_key: None,
@@ -307,6 +355,28 @@ impl TenancyConfig {
         }
         config.storage.central_bucket = env.get("TENANCY_CENTRAL_BUCKET");
         config.storage.s3_disk = env.get("TENANCY_S3_DISK");
+        if let Some(hosts) = env.get::<String>("TENANCY_READ_HOSTS") {
+            config.replicas.read_hosts = split_list(&hosts);
+        }
+        config.replicas.max_lag = seconds(env, "TENANCY_REPLICA_MAX_LAG");
+        if let Some(fallback) = flag(env, "TENANCY_REPLICA_FALLBACK") {
+            config.replicas.fallback_to_primary = fallback;
+        }
+        if let Some(interval) = seconds(env, "TENANCY_REPLICA_CHECK_INTERVAL") {
+            config.replicas.check_interval = interval;
+        }
+        if let Some(timeout) = seconds(env, "TENANCY_REPLICA_CHECK_TIMEOUT") {
+            config.replicas.check_timeout = timeout;
+        }
+        if let Some(rise) = env.get::<u32>("TENANCY_REPLICA_RISE") {
+            config.replicas.rise = rise.max(1);
+        }
+        if let Some(fall) = env.get::<u32>("TENANCY_REPLICA_FALL") {
+            config.replicas.fall = fall.max(1);
+        }
+        if let Some(shared) = flag(env, "TENANCY_REPLICA_SHARED_STATE") {
+            config.replicas.shared_state = shared;
+        }
         if let Some(concurrency) = env.get("TENANCY_CONCURRENCY") {
             config.concurrency = concurrency;
         }
@@ -324,6 +394,23 @@ impl TenancyConfig {
             .iter()
             .any(|central| crate::model::normalize_host(central) == host)
     }
+}
+
+/// A duration in (possibly fractional) seconds.
+fn seconds(env: &Env, name: &str) -> Option<Duration> {
+    env.get::<String>(name)
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(Duration::from_secs_f64)
+}
+
+fn flag(env: &Env, name: &str) -> Option<bool> {
+    env.get::<String>(name).map(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 fn split_list(value: &str) -> Vec<String> {

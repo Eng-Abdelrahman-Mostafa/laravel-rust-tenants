@@ -169,7 +169,7 @@ impl ProvisionStep for HookStep {
         let tenant = Arc::new(context.tenant.clone());
         let run = Arc::clone(&self.run);
         tenancy
-            .run(Arc::clone(&tenant), async move { run(tenant).await })
+            .run_on_primary(Arc::clone(&tenant), async move { run(tenant).await })
             .await?
     }
 
@@ -179,7 +179,7 @@ impl ProvisionStep for HookStep {
         };
         let tenant = Arc::new(context.tenant.clone());
         tenancy
-            .run(Arc::clone(&tenant), async move { compensate(tenant).await })
+            .run_on_primary(Arc::clone(&tenant), async move { compensate(tenant).await })
             .await?
     }
 }

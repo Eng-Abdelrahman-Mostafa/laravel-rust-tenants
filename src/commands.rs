@@ -30,6 +30,7 @@ pub fn register(app: &mut Registrar) {
     commands.add::<TenantMaintenance>();
     commands.add::<PurgeTenant>();
     commands.add::<PromoteTenant>();
+    commands.add::<ListReplicas>();
 }
 
 /// Under hybrid isolation, migrate (or roll back) the shared database once, then keep only the
@@ -628,6 +629,133 @@ impl PromoteTenant {
                 Ok(1)
             }
         }
+    }
+}
+
+/// Check the read replicas of tenant connections and list their health.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:replicas")]
+pub struct ListReplicas {
+    /// Show what the processes last shared through the central cache store instead of checking.
+    #[arg(long)]
+    cached: bool,
+    /// Exit with 1 when a replica is down.
+    #[arg(long)]
+    strict: bool,
+}
+
+#[laravel::console::command]
+impl ListReplicas {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        use std::collections::BTreeMap;
+
+        let tenancy = tenancy().await?;
+        let monitor = tenancy.replicas();
+        let base = crate::bootstrap::database::template_config(&tenancy, None)?;
+        // Which tenants read from each server: `default` for TENANCY_READ_HOSTS.
+        let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let settings = monitor.settings().clone();
+        for entry in &settings.read_hosts {
+            if let Some(replica) = crate::replicas::Replica::parse(entry) {
+                monitor.track(&base, &replica)?;
+                users
+                    .entry(replica.key().to_owned())
+                    .or_default()
+                    .push("default".into());
+            }
+        }
+        for tenant in tenancy.store().all(None).await? {
+            if !tenant.data.contains_key(keys::READ_HOSTS) {
+                continue;
+            }
+            for replica in crate::replicas::replicas_of(&settings, &tenant) {
+                monitor.track(&base, &replica)?;
+                users
+                    .entry(replica.key().to_owned())
+                    .or_default()
+                    .push(tenant.id.to_string());
+            }
+        }
+        if users.is_empty() {
+            console.info(
+                "No read replicas are configured (TENANCY_READ_HOSTS or data.tenancy_read_hosts).",
+            );
+            return Ok(0);
+        }
+        let statuses: Vec<(String, Option<crate::replicas::ReplicaStatus>)> = if self.cached {
+            if !monitor.is_shared() {
+                console.warn(
+                    "The central cache store isn't shared between processes, so there is nothing cached to show; checking now instead.",
+                );
+                monitor
+                    .check()
+                    .await
+                    .into_iter()
+                    .map(|status| (status.replica.clone(), Some(status)))
+                    .collect()
+            } else {
+                monitor.shared_statuses().await
+            }
+        } else {
+            monitor
+                .check()
+                .await
+                .into_iter()
+                .map(|status| (status.replica.clone(), Some(status)))
+                .collect()
+        };
+        let mut down = 0;
+        let mut rows = Vec::new();
+        for (replica, status) in statuses {
+            let used_by = users.get(&replica).map(|ids| {
+                if ids.len() > 5 {
+                    format!("{}, … ({} in all)", ids[..5].join(", "), ids.len())
+                } else {
+                    ids.join(", ")
+                }
+            });
+            let (state, lag, checked, error) = match &status {
+                Some(status) => {
+                    if !status.up {
+                        down += 1;
+                    }
+                    (
+                        if status.up { "up" } else { "down" }.to_owned(),
+                        status
+                            .lag_ms
+                            .map(|ms| format!("{:.1}s", ms as f64 / 1000.0))
+                            .unwrap_or_default(),
+                        format!("{:.1}s ago", status.age().as_secs_f64()),
+                        status.error.clone().unwrap_or_default(),
+                    )
+                }
+                None => (
+                    "unknown".into(),
+                    String::new(),
+                    "never".into(),
+                    String::new(),
+                ),
+            };
+            rows.push([
+                replica,
+                state,
+                lag,
+                checked,
+                used_by.unwrap_or_default(),
+                error,
+            ]);
+        }
+        console.table(
+            ["Replica", "Status", "Lag", "Checked", "Used by", "Error"],
+            rows,
+        );
+        let mode = if monitor.is_shared() {
+            "shared through the central cache store"
+        } else {
+            "tracked per process"
+        };
+        console.info(format!("Health is {mode}."));
+        Ok(if self.strict && down > 0 { 1 } else { 0 })
     }
 }
 

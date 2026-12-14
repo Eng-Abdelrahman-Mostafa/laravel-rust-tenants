@@ -40,6 +40,7 @@ crates.io.
 - [Configuration reference](#configuration-reference)
 - [The tenant context](#the-tenant-context)
 - [Isolation modes and bootstrappers](#isolation-modes-and-bootstrappers)
+- [Read replicas](#read-replicas)
 - [Identifying tenants](#identifying-tenants)
 - [Middleware](#middleware)
 - [Tenants, domains and data](#tenants-domains-and-data)
@@ -64,6 +65,7 @@ crates.io.
 | Models | `Tenant` (bigint, string or UUID id, a type, custom columns, a JSON `data` column with an atomic merge API) and `Domain` (several per tenant, typed: frontend, backend, admin, custom). The central migrations ship with the crate. | Bigint ids on PostgreSQL, MySQL and SQLite. String and UUID ids and custom columns: unit tests only |
 | Context | A task-local current tenant. `run` and `central` are re-entrant and restore the outer context when they return, error, panic or are cancelled. A tenant becomes current only after every bootstrapper succeeds, and the finished bootstrappers are rolled back when a later one fails. | Nesting and restore on PostgreSQL, MySQL and SQLite; errors, panics and cancellation in-process |
 | Isolation | Database per tenant (LRU pool registry with a cap), schema per tenant (`search_path`), PostgreSQL row-level security (`set_config` per session or per transaction, plus a policy generator), or hybrid (each tenant shared or dedicated, with promotion from one to the other). | Database per tenant: PostgreSQL, MySQL, SQLite. Schema, RLS and hybrid: PostgreSQL (they are PostgreSQL-only), as a non-superuser role. Hybrid covers mixed placements, migrate, promote with a failure half-way and a resume, and purges in both placements |
+| Read replicas | Per-tenant or default replicas for every isolation mode, health checks with replication lag (PostgreSQL) and hysteresis, failover to the primary, a new pool per healthy set (in-flight queries finish on the old one), sticky reads, health shared and checks coordinated through Redis (or any shared central cache store), `tenants:replicas`. Admin paths always use the primary. | A real PostgreSQL primary and streaming replica (`pg_basebackup`): replica killed, restarted and rejoining after the rise count, replay paused past the lag limit, per-tenant overrides and URL entries; shared health between two monitors through Redis |
 | Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. | Database per tenant on PostgreSQL, MySQL and SQLite. Config overrides in-process and on a PostgreSQL queue worker. Storage on local disk and S3 (PostgreSQL). Log context: not asserted |
 | Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. | Domain and header over real HTTP (PostgreSQL). Subdomain, path, query, signed state, lookup, chains and caching: unit tests |
 | Middleware | `InitializeTenancy` (JSON 404 by default, maintenance on every tenant route, universal routes), `PreventAccessFromCentralDomains`, `CentralOnly`. | Real Axum requests for central, tenant and unknown hosts (PostgreSQL) |
@@ -103,7 +105,7 @@ or, in `Cargo.toml`, with the features you need:
 
 ```toml
 [dependencies]
-laravel-rust-tenants = { version = "0.1", features = ["postgres"] }
+laravel-rust-tenants = { version = "0.2", features = ["postgres"] }
 ```
 
 The crate needs `laravel-rust` 0.3 and Rust 1.99 or later.
@@ -164,6 +166,13 @@ A complete runnable application lives in [`examples/minimal`](examples/minimal/m
 | `TENANCY_TENANT_POOL_SIZE` | `database.tenant_pool_size` | `5` | Connections per tenant pool. |
 | — | `database.on_registry_full` | `Overflow` | `Overflow` opens past the cap when every pool is busy. `Error` refuses. |
 | — | `database.rls_setting` | `app.tenant_id` | The PostgreSQL setting that RLS policies read. |
+| `TENANCY_READ_HOSTS` | `replicas.read_hosts` | none | Read replicas of every tenant connection, comma-separated: `host`, `host:port` or a URL. A tenant's `data.tenancy_read_hosts` replaces them. |
+| `TENANCY_REPLICA_MAX_LAG` | `replicas.max_lag` | none | Seconds of replication lag after which a replica is taken out (PostgreSQL). |
+| `TENANCY_REPLICA_FALLBACK` | `replicas.fallback_to_primary` | `true` | With no healthy replica, read from the primary. |
+| `TENANCY_REPLICA_CHECK_INTERVAL` | `replicas.check_interval` | `5` | Seconds between health checks. `0` turns automatic checks off. |
+| `TENANCY_REPLICA_CHECK_TIMEOUT` | `replicas.check_timeout` | `2` | Seconds a check waits for a replica. |
+| `TENANCY_REPLICA_RISE` / `TENANCY_REPLICA_FALL` | `replicas.rise` / `replicas.fall` | `2` / `1` | Passing checks before a down replica is used again / failing checks before an up one is taken out. |
+| `TENANCY_REPLICA_SHARED_STATE` | `replicas.shared_state` | `true` | Share health through the central cache store when it is shared between processes (Redis, database). |
 | `TENANCY_CACHE_INNER_STORE` | `cache.inner_store` | the default store | The store that the `tenant` store wraps. |
 | `TENANCY_CENTRAL_CACHE_STORE` | `cache.central_store` | the inner store | The store that `tenancy::cache::central()` returns. |
 | `TENANCY_STORAGE_ROOT` | `storage.local_root` | `storage/tenants` | The parent directory of tenant directories, relative to the base path. |
@@ -285,6 +294,53 @@ Other bootstrappers:
 Write your own by implementing `Bootstrapper` (`name`, `bootstrap(&Tenant, &mut Scope)`, and
 optionally `revert`).
 
+## Read replicas
+
+Every isolation mode can read from replicas. Set default replicas for every tenant, or give a
+tenant its own:
+
+```sh
+TENANCY_READ_HOSTS=10.0.0.6,10.0.0.7:6432,postgres://reader:secret@replica-3/app
+TENANCY_REPLICA_MAX_LAG=5
+```
+
+```rust
+Tenant::new(0).with(keys::READ_HOSTS, "big-tenant-replica:5432")  // this tenant only; "" = none
+```
+
+- **Entries** work like `DB_READ_HOSTS`. `host` or `host:port` keeps the tenant connection's
+  credentials, database and options. A URL brings its own credentials; under database per tenant
+  (and for dedicated hybrid tenants) its database is replaced with the tenant's, elsewhere it
+  should name the shared database. The template connection's own `DB_READ_HOSTS` are not used
+  for tenants.
+- **Health** is checked per server: a short-timeout connection and, on PostgreSQL, the
+  replication lag (zero when the replica has replayed everything it received). A failing or
+  lagging replica is taken out after `TENANCY_REPLICA_FALL` failures and comes back after
+  `TENANCY_REPLICA_RISE` passes in a row. A replica is not used until its first check passes.
+- **Failover:** with no healthy replica, reads go to the primary (`TENANCY_REPLICA_FALLBACK`).
+  Between a replica dying and the next check, reads on it can fail, so keep the check interval
+  short (and the connection's `acquire_timeout` reasonable if a host can blackhole).
+- **Pools:** `tenancy_db_7` reads from the primary only; `tenancy_db_7_r<fingerprint>` reads from
+  one set of healthy replicas. When the set changes, new scopes use the new pool and the old one
+  closes when the scopes using it end, so running queries are never cut off.
+- **Sticky reads:** the template connection's `sticky` setting applies, so a scope that wrote
+  reads its own writes from the primary.
+- **Admin paths use the primary:** migrations, seeders, rollbacks, provisioning steps, promotion,
+  purges and synced-resource reads. Use `tenancy.run_on_primary(tenant, ..)` (or
+  `tenancy::replicas::on_primary`) for your own read-then-write flows.
+- **Redis:** when the central cache store is shared between processes (set
+  `TENANCY_CENTRAL_CACHE_STORE=redis`), every server and worker sees the same health, and a lock
+  lets one process check each replica per interval. With a per-process store, each process
+  checks on its own.
+- **Checks** start in the background from the bootstraps that need them, at most once per
+  interval. `tenancy.replicas().check()` checks now.
+- `tenants:replicas` checks every replica and lists its state, lag, last check, the tenants that
+  use it and the last error (`--cached` shows the shared state without checking, `--strict` exits
+  1 when one is down). Credentials never appear in it, in logs or in cache keys.
+
+Lag is measured on PostgreSQL only; MySQL replicas get the connection check. SQLite ignores
+replicas.
+
 ## Identifying tenants
 
 | Resolver | Reads |
@@ -388,6 +444,7 @@ tenancy::purge::purge(&tenancy, &plan, typed_by_operator).await?;
 | `tenants:maintenance on\|off [--message] [--retry-after] [--secret]` | Turns maintenance mode on or off. |
 | `tenants:purge --tenant=ID [--dry-run] [--confirm=ID]` | Shows the plan, asks for confirmation, then purges. |
 | `tenants:promote --tenant=ID [--settle=SECONDS]` | `hybrid` only: moves a shared tenant into its own database. Run it again to resume. |
+| `tenants:replicas [--cached] [--strict]` | Checks the read replicas and lists their health. See [Read replicas](#read-replicas). |
 
 The flags work like this:
 

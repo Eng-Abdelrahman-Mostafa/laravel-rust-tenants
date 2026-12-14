@@ -28,6 +28,9 @@ pub mod keys {
     pub const LOCALE: &str = "locale";
     /// Where the tenant lives under hybrid isolation: `shared` or `dedicated`.
     pub const PLACEMENT: &str = "tenancy_placement";
+    /// The tenant's read replicas, replacing `TENANCY_READ_HOSTS`: a comma-separated string or an
+    /// array of strings. Empty: no replicas.
+    pub const READ_HOSTS: &str = "tenancy_read_hosts";
 }
 
 /// A tenant: an id, an optional type, the application's own extra columns, and a JSON `data`

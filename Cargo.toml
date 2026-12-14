@@ -1,9 +1,9 @@
 [package]
 name = "laravel-rust-tenants"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Multi-tenancy for Laravel Rust: tenant identification, scoped bootstrappers, database/schema/RLS/hybrid isolation, provisioning, promotion and tenant-aware CLI."
+description = "Multi-tenancy for Laravel Rust: tenant identification, scoped bootstrappers, database/schema/RLS/hybrid isolation, read replicas with failover, provisioning, promotion and tenant-aware CLI."
 license = "MIT"
 authors = ["Eng-Abdelrahman-Mostafa"]
 readme = "README.md"

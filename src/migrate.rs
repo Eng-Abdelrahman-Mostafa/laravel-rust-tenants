@@ -168,7 +168,7 @@ impl Tenancy {
     /// Fails when a bootstrapper or a migration fails. Migrations that completed stay applied.
     pub async fn migrate(&self, tenant: impl Into<Arc<Tenant>>) -> Result<MigrationReport> {
         let migrations = self.tenant_migrations()?;
-        self.run(tenant, async move { migrate_default(&migrations).await })
+        self.run_on_primary(tenant, async move { migrate_default(&migrations).await })
             .await?
     }
 
@@ -190,7 +190,7 @@ impl Tenancy {
     /// Fails at the first failing seeder.
     pub async fn seed(&self, tenant: impl Into<Arc<Tenant>>) -> Result<Vec<String>> {
         let seeders = self.schema().seeders.clone();
-        self.run(tenant, async move {
+        self.run_on_primary(tenant, async move {
             let mut ran = Vec::new();
             for (name, seeder) in seeders {
                 seeder().await?;
@@ -213,7 +213,7 @@ impl Tenancy {
         batches: usize,
     ) -> Result<MigrationReport> {
         let downs = self.schema().downs.clone();
-        self.run(
+        self.run_on_primary(
             tenant,
             async move { rollback_default(&downs, batches).await },
         )
