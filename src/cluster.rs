@@ -1489,6 +1489,13 @@ impl Cluster {
                 }
             }
         }
+        // A replica carries the `synchronous_standby_names` of the primary it was cloned or
+        // rewound from; settle it now, or the first commits wait for a replica that isn't there.
+        let fresh = BTreeMap::from([(
+            target.to_owned(),
+            probe(&config, self.replica_settings.check_timeout).await,
+        )]);
+        self.manage_sync(&fresh).await;
         self.apply();
         Ok(())
     }

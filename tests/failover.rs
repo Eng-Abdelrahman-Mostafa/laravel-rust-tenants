@@ -666,3 +666,60 @@ async fn automatic_failover_rejoin_and_switch_back() {
     })
     .await;
 }
+
+/// A replica that carries `synchronous_standby_names` (rejoined or cloned from a primary that had
+/// it) and is promoted with no other replica must not hold commits waiting for one.
+#[cfg(feature = "redis")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promoted_replica_does_not_wait_for_a_missing_replica() {
+    let Some(redis) = common::env("TENANCY_TEST_REDIS_URL") else {
+        common::skip("TENANCY_TEST_REDIS_URL isn't set (run scripts/test-services.sh up)");
+        return;
+    };
+    let Some(servers) = start_servers("s", 1) else {
+        return;
+    };
+    let n1 = servers.address(1);
+    let app = app(
+        &servers,
+        "sync",
+        vec![
+            ("TENANCY_FAILOVER", "auto".to_owned()),
+            ("TENANCY_FAILOVER_AFTER", "1".to_owned()),
+            ("REDIS_URL", redis),
+            ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
+        ],
+    )
+    .create();
+    common::with_central(&app, "sync", async |tenancy: Tenancy| {
+        let acme = Provisioner::new(tenancy.clone())
+            .provision(Tenant::new(0))
+            .await
+            .unwrap();
+        tenancy.run(acme.clone(), add_note("first")).await.unwrap();
+        // As a clone of a synchronous primary would have it.
+        servers.psql(
+            1,
+            "postgres",
+            "ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (*)'",
+        );
+        servers.psql(1, "postgres", "SELECT pg_reload_conf()");
+        tenancy.replicas().check().await;
+
+        servers.kill(0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while tenancy.replicas().cluster().primary().as_deref() != Some(n1.as_str()) {
+            assert!(Instant::now() < deadline, "nothing was promoted");
+            tenancy.replicas().check().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tenancy.run(acme.clone(), add_note("after")),
+        )
+        .await
+        .expect("the first write on the new primary didn't wait for a replica")
+        .unwrap();
+    })
+    .await;
+}

@@ -12,7 +12,10 @@ use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 use tenancy::middleware::{InitializeTenancy, PreventAccessFromCentralDomains};
 use tenancy::provision::Provisioner;
-use tenancy::resolver::HeaderResolver;
+use tenancy::resolver::{
+    Chain, HeaderResolver, LookupResolver, PathResolver, QueryResolver, SignedStateResolver,
+    SubdomainResolver,
+};
 use tenancy::{DomainKind, Tenancy, Tenant};
 
 fn whoami() -> Json<Value> {
@@ -180,6 +183,190 @@ async fn broadcast_auth_allows_only_the_current_tenant() {
         auth("central.test", globex_channel)
             .await
             .assert_status(403);
+    })
+    .await;
+}
+
+const STATE_KEY: &[u8] = b"lrt-signed-state-key-0123456789abcdef";
+
+/// Every resolver other than domain and header, through real requests: the tenant each finds,
+/// and the 404 for an unknown, forged or missing identifier.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_resolver_identifies_tenants_over_http() {
+    if !common::postgres_available() {
+        return;
+    }
+    let app = common::configure("resolve", common::default_tenancy)
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                route
+                    .middleware(
+                        InitializeTenancy::new().resolver(SubdomainResolver::new(["saas.test"])),
+                    )
+                    .group(|route| {
+                        route.get("/sub", async || whoami());
+                    });
+                route
+                    .middleware(InitializeTenancy::new().resolver(PathResolver::new().segment(1)))
+                    .group(|route| {
+                        route.get("/t/{tenant}/whoami", async || whoami());
+                    });
+                route
+                    .middleware(InitializeTenancy::new().resolver(QueryResolver::param("account")))
+                    .group(|route| {
+                        route.get("/query", async || whoami());
+                    });
+                route
+                    .middleware(
+                        InitializeTenancy::new().resolver(SignedStateResolver::new(STATE_KEY)),
+                    )
+                    .group(|route| {
+                        route.get("/oauth/callback", async || whoami());
+                    });
+                route
+                    .middleware(
+                        InitializeTenancy::new()
+                            .resolver(LookupResolver::header("stripe", "x-stripe-account")),
+                    )
+                    .group(|route| {
+                        route.get("/webhook", async || whoami());
+                    });
+                route
+                    .middleware(
+                        InitializeTenancy::new().resolver(
+                            Chain::new()
+                                .then(HeaderResolver::new())
+                                .then(QueryResolver::new()),
+                        ),
+                    )
+                    .group(|route| {
+                        route.get("/chain", async || whoami());
+                    });
+            });
+        })
+        .create();
+    let app = Arc::new(app);
+    let client = Arc::clone(&app);
+    common::with_central(&app, "resolve", async move |tenancy: Tenancy| {
+        let provisioner = Provisioner::new(tenancy.clone());
+        let acme = provisioner
+            .provision_with_domains(
+                Tenant::new(0),
+                vec![("acme".into(), DomainKind::Frontend, true)],
+            )
+            .await
+            .unwrap();
+        let globex = provisioner.provision(Tenant::new(0)).await.unwrap();
+        let (acme_id, globex_id) = (acme.id.to_string(), globex.id.to_string());
+        tenancy
+            .store()
+            .set_lookup("stripe", "acct_123", &globex.id)
+            .await
+            .unwrap();
+        let is = |id: &str| json!({ "tenant": id });
+        let found = async |response: laravel::testing::TestResponse, id: &str| {
+            response.assert_status(200);
+            assert_eq!(response.json(), is(id));
+        };
+        let missing = |response: laravel::testing::TestResponse| {
+            response.assert_status(404);
+        };
+
+        // Subdomain: the label is the domain record; other labels and nested ones are refused.
+        found(client.get("http://acme.saas.test/sub").await, &acme_id).await;
+        missing(client.get("http://nobody.saas.test/sub").await);
+        missing(client.get("http://a.acme.saas.test/sub").await);
+
+        // Path segment.
+        found(
+            client
+                .get(format!("http://api.test/t/{globex_id}/whoami"))
+                .await,
+            &globex_id,
+        )
+        .await;
+        missing(client.get("http://api.test/t/999999/whoami").await);
+
+        // Query parameter.
+        found(
+            client
+                .get(format!("http://api.test/query?account={acme_id}"))
+                .await,
+            &acme_id,
+        )
+        .await;
+        missing(client.get("http://api.test/query?account=999999").await);
+
+        // Signed state: a real one finds its tenant; a tampered or foreign-key one doesn't.
+        let resolver = SignedStateResolver::new(STATE_KEY);
+        let state = resolver
+            .state(
+                &globex.id,
+                std::time::Duration::from_secs(60),
+                serde_json::Map::new(),
+            )
+            .unwrap();
+        found(
+            client
+                .get(format!("http://api.test/oauth/callback?state={state}"))
+                .await,
+            &globex_id,
+        )
+        .await;
+        let mut tampered = state.clone();
+        tampered.pop();
+        tampered.push(if state.ends_with('A') { 'B' } else { 'A' });
+        missing(
+            client
+                .get(format!("http://api.test/oauth/callback?state={tampered}"))
+                .await,
+        );
+        let foreign = SignedStateResolver::new(b"another-key-another-key-another-key".to_vec())
+            .state(
+                &acme.id,
+                std::time::Duration::from_secs(60),
+                serde_json::Map::new(),
+            )
+            .unwrap();
+        missing(
+            client
+                .get(format!("http://api.test/oauth/callback?state={foreign}"))
+                .await,
+        );
+
+        // Lookup table (a webhook's account id).
+        found(
+            client
+                .get("http://api.test/webhook")
+                .header("x-stripe-account", "acct_123")
+                .await,
+            &globex_id,
+        )
+        .await;
+        missing(
+            client
+                .get("http://api.test/webhook")
+                .header("x-stripe-account", "acct_unknown")
+                .await,
+        );
+
+        // Chain: the header wins, the query is the fallback.
+        found(
+            client
+                .get(format!("http://api.test/chain?tenant={globex_id}"))
+                .header("x-tenant-id", &acme_id)
+                .await,
+            &acme_id,
+        )
+        .await;
+        found(
+            client
+                .get(format!("http://api.test/chain?tenant={globex_id}"))
+                .await,
+            &globex_id,
+        )
+        .await;
+        missing(client.get("http://api.test/chain").await);
     })
     .await;
 }
