@@ -59,6 +59,25 @@ fn mode(path: &std::path::Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+/// A copy of `file`'s manifest next to a garbage data file: a backup that passes every check up
+/// to loading.
+fn corrupt_copy(file: &std::path::Path) -> std::path::PathBuf {
+    let bad = file.with_file_name(format!(
+        "corrupt-{}",
+        file.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::write(&bad, b"this is not a backup").unwrap();
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(backup::manifest_path(file)).unwrap()).unwrap();
+    manifest["file"] = bad.file_name().unwrap().to_string_lossy().into();
+    std::fs::write(
+        backup::manifest_path(&bad),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    bad
+}
+
 /// Back up, refuse to restore over live data, restore with `replace`, and copy into another tenant.
 async fn database_round_trip(backend: Backend) {
     if !backend.available() {
@@ -125,6 +144,19 @@ async fn database_round_trip(backend: Backend) {
             .await
             .unwrap()
             .unwrap();
+
+        // A backup that fails to load never costs the tenant its data, even with `replace`.
+        let bad = corrupt_copy(&file);
+        assert!(
+            backup::restore(&tenancy, &acme, &bad, true, &tools)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tenancy.run(acme.clone(), notes()).await.unwrap(),
+            ["first", "second", "third"],
+            "the failed restore left the tenant as it was"
+        );
 
         // A database backup copies into another tenant.
         backup::restore(&tenancy, &globex, &file, true, &tools)
@@ -211,6 +243,17 @@ async fn postgres_schema_round_trip() {
             backup::restore(&tenancy, &acme, &file, false, &tools)
                 .await
                 .is_err()
+        );
+        let bad = corrupt_copy(&file);
+        assert!(
+            backup::restore(&tenancy, &acme, &bad, true, &tools)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tenancy.run(acme.clone(), notes()).await.unwrap(),
+            ["acme", "later"],
+            "the failed restore put the schema back"
         );
         backup::restore(&tenancy, &acme, &file, true, &tools)
             .await

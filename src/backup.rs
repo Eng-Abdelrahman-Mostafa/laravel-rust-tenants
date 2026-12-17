@@ -6,7 +6,7 @@
 //! | Database per tenant, MySQL / MariaDB | `mysqldump --single-transaction` | `mysql` |
 //! | Database per tenant, SQLite | `VACUUM INTO` (a consistent copy while in use) | the file put back |
 //! | Schema per tenant (PostgreSQL) | `pg_dump --schema` | `pg_restore` |
-//! | Hybrid, dedicated tenant | as database per tenant | as database per tenant |
+//! | Hybrid, dedicated tenant (PostgreSQL) | `pg_dump --enable-row-security` as the tenant | `pg_restore` |
 //! | RLS, hybrid shared tenant, none | refused: the tenant's rows share tables with other tenants | |
 //!
 //! Each backup is a data file plus a `.json` manifest next to it (tenant, isolation, dialect,
@@ -14,10 +14,22 @@
 //! friends through the environment or a private options file, never the command line, so they
 //! don't show up in `ps`.
 //!
-//! A restore refuses a target that already holds tables, unless `replace` is set, in which case
-//! the tenant's database (or schema) is dropped and recreated first: take a backup of it before.
-//! A database-per-tenant backup can be restored into another tenant (a copy); a schema backup
-//! only into the tenant it came from, since the dump names the schema.
+//! A restore refuses a target that already holds tables, unless `replace` is set. Replacing never
+//! drops the tenant's data before the backup has loaded:
+//!
+//! - PostgreSQL databases load into a side database, which is renamed into place once complete.
+//! - PostgreSQL schemas: the tenant's schema is renamed aside, the backup loads in one
+//!   transaction, and the old schema is dropped after, or renamed back when the load fails.
+//! - MySQL can't rename a database, so the backup first loads into a side database (proving the
+//!   file and the tools), which is dropped; then the tenant's database is recreated and loaded.
+//! - SQLite: the backup is copied next to the database and renamed over it.
+//!
+//! Put the tenant in maintenance while it is restored: its pools are closed, and requests that
+//! arrive during the swap fail. A database-per-tenant backup can be restored into another tenant
+//! (a copy); a schema backup only into the tenant it came from, since the dump names the schema.
+//!
+//! TLS settings of the connection (`sslmode`, root and client certificates) are passed to the
+//! tools, so they verify the server exactly as the application does.
 //!
 //! The command-line tools must be at least as new as the server (`pg_dump` refuses a newer
 //! server); point `bindir` at them when they aren't on `PATH`.
@@ -59,12 +71,26 @@ pub struct Manifest {
 
 /// Where the command-line tools are.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Tools {
     /// The directory of `pg_dump`/`pg_restore` or `mysqldump`/`mysql` (`None`: `PATH`).
     pub bindir: Option<PathBuf>,
 }
 
 impl Tools {
+    /// The tools on `PATH`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The tools in `dir`.
+    #[must_use]
+    pub fn bindir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.bindir = Some(dir.into());
+        self
+    }
+
     fn command(&self, name: &str) -> Command {
         let program = self
             .bindir
@@ -91,6 +117,7 @@ pub async fn backup(
     let target = Target::of(tenancy, tenant)?;
     create_private_dir(dir)?;
     let stamp = crate::cluster::now_ms();
+    // Ids are digits, or lower-case letters, digits and `-`: safe in a file name.
     let id = tenant.id.to_string();
     let extension = match target.dialect {
         Dialect::Postgres => "dump",
@@ -134,8 +161,8 @@ pub async fn backup(
 }
 
 /// Restore the backup `file` (a data file with its `.json` manifest next to it) into `tenant`.
-/// With `replace`, the tenant's database or schema is dropped and recreated first; without it,
-/// a target that already holds tables is refused.
+/// With `replace`, the tenant's current data is replaced once the backup has loaded (see the
+/// [module docs](self)); without it, a target that already holds tables is refused.
 ///
 /// # Errors
 ///
@@ -183,35 +210,120 @@ pub async fn restore(
 
     let admin = tenancy.admin();
     admin.close_pools(tenant);
-    match &target.kind {
-        Kind::Database(name) => {
-            if admin.database_exists(name).await? {
-                if has_tables(&target).await? {
-                    if !replace {
-                        return Err(not_empty(&tenant.id.to_string()));
-                    }
-                    admin.drop_database(name).await?;
-                    admin.create_database(name).await?;
-                }
-            } else {
-                admin.create_database(name).await?;
-            }
+    let exists = match &target.kind {
+        Kind::Database(_) if target.dialect == Dialect::Sqlite => true,
+        Kind::Database(name) => admin.database_exists(name).await?,
+        Kind::Schema(schema) => admin.schema_exists(schema).await?,
+    };
+    if exists && !replace && has_tables(&target).await? {
+        return Err(not_empty(&tenant.id.to_string()));
+    }
+    let outcome = match (&target.kind, target.dialect) {
+        (Kind::Database(_), Dialect::Sqlite) => sqlite_restore(&target, file),
+        (Kind::Database(name), _) => {
+            restore_database(tenancy, &target, name, exists, file, tools).await
         }
-        Kind::Schema(schema) => {
-            if admin.schema_exists(schema).await? {
-                if has_tables(&target).await? && !replace {
-                    return Err(not_empty(&tenant.id.to_string()));
+        (Kind::Schema(schema), _) => restore_schema(&target, schema, exists, file, tools).await,
+    };
+    admin.close_pools(tenant);
+    outcome
+}
+
+/// A name for the side database or schema of `name`, within the 63-byte identifier limit.
+fn side_name(name: &str) -> String {
+    const SUFFIX: &str = "_restoring";
+    let keep = name.len().min(63 - SUFFIX.len());
+    format!("{}{SUFFIX}", &name[..keep])
+}
+
+/// Load the dump into a side database first, so a bad file or a failing tool never costs the
+/// tenant its data.
+async fn restore_database(
+    tenancy: &Tenancy,
+    target: &Target,
+    name: &str,
+    exists: bool,
+    file: &Path,
+    tools: &Tools,
+) -> Result<()> {
+    let admin = tenancy.admin();
+    let side = side_name(name);
+    admin.drop_database(&side).await?;
+    admin.create_database(&side).await?;
+    let staged = target.on_database(&side);
+    let loaded = match target.dialect {
+        Dialect::Postgres => pg_restore(&staged, file, tools).await,
+        _ => mysql_restore(&staged, file, tools).await,
+    };
+    if let Err(error) = loaded {
+        let _ = admin.drop_database(&side).await;
+        return Err(error);
+    }
+    if target.dialect == Dialect::Postgres {
+        if exists {
+            admin.drop_database(name).await?;
+        }
+        return admin.rename_database(&side, name).await;
+    }
+    // MySQL has no RENAME DATABASE: the side load proved the file and the tools, so load again.
+    admin.drop_database(&side).await?;
+    if exists {
+        admin.drop_database(name).await?;
+    }
+    admin.create_database(name).await?;
+    mysql_restore(target, file, tools).await
+}
+
+/// Rename the tenant's schema aside, load the dump (one transaction), then drop the old schema,
+/// or put it back when the load fails.
+async fn restore_schema(
+    target: &Target,
+    schema: &str,
+    exists: bool,
+    file: &Path,
+    tools: &Tools,
+) -> Result<()> {
+    let quote = |name: &str| crate::sql::quote_identifier(laravel::db::Driver::Postgres, name);
+    let side = side_name(schema);
+    let (current, aside) = (quote(schema)?, quote(&side)?);
+    let mut config = target.config.clone();
+    config.max_connections = 1;
+    config.read = None;
+    config.init_sql = Vec::new();
+    let connection = laravel::db::manager().connect(config)?;
+    let run_sql = |sql: String| {
+        let connection = connection.clone();
+        async move {
+            connection
+                .query(crate::sql::trusted(sql))
+                .unprepared()
+                .await
+                .map(|_| ())
+        }
+    };
+    let outcome = async {
+        if exists {
+            run_sql(format!("DROP SCHEMA IF EXISTS {aside} CASCADE")).await?;
+            run_sql(format!("ALTER SCHEMA {current} RENAME TO {aside}")).await?;
+        }
+        match pg_restore(target, file, tools).await {
+            Ok(()) => {
+                if exists {
+                    run_sql(format!("DROP SCHEMA {aside} CASCADE")).await?;
                 }
-                admin.drop_schema(schema).await?;
+                Ok(())
+            }
+            Err(error) => {
+                run_sql(format!("DROP SCHEMA IF EXISTS {current} CASCADE")).await?;
+                if exists {
+                    run_sql(format!("ALTER SCHEMA {aside} RENAME TO {current}")).await?;
+                }
+                Err(error)
             }
         }
     }
-    let outcome = match target.dialect {
-        Dialect::Sqlite => sqlite_restore(&target, file),
-        Dialect::Postgres => pg_restore(&target, file, tools).await,
-        Dialect::MySql => mysql_restore(&target, file, tools).await,
-    };
-    admin.close_pools(tenant);
+    .await;
+    connection.close().await;
     outcome
 }
 
@@ -230,7 +342,7 @@ pub fn manifest_path(file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Kind {
     Database(String),
     Schema(String),
@@ -252,6 +364,9 @@ struct Target {
     /// A connection to the tenant's database (database kind) or the template database (schema).
     config: ConnectionConfig,
     endpoint: Endpoint,
+    /// `PGOPTIONS` setting the tenant for row-level security, when its tables force it (a
+    /// dedicated hybrid tenant keeps the policies of the shared tables).
+    row_security: Option<String>,
 }
 
 impl Target {
@@ -265,15 +380,21 @@ impl Target {
             )
             .into()
         };
+        let mut row_security = None;
         let (kind, config) = match isolation {
             Isolation::Database => (
                 Kind::Database(database::database_name(tenancy, tenant)?),
                 database::database_connection_config(tenancy, tenant, None)?,
             ),
-            Isolation::Hybrid if !tenancy.is_shared_tenant(tenant) => (
-                Kind::Database(database::database_name(tenancy, tenant)?),
-                database::database_connection_config(tenancy, tenant, None)?,
-            ),
+            Isolation::Hybrid if !tenancy.is_shared_tenant(tenant) => {
+                // Ids are digits, or lower-case letters, digits and `-`: nothing to escape.
+                let setting = database::validate_setting(&tenancy.config().database.rls_setting)?;
+                row_security = Some(format!("-c {setting}={}", tenant.id));
+                (
+                    Kind::Database(database::database_name(tenancy, tenant)?),
+                    database::database_connection_config(tenancy, tenant, None)?,
+                )
+            }
             Isolation::Schema => (
                 Kind::Schema(database::schema_name(tenancy, tenant)?),
                 database::template_config(tenancy, None)?,
@@ -302,19 +423,103 @@ impl Target {
             dialect,
             config,
             endpoint,
+            row_security,
         })
+    }
+
+    /// The same server, connected to `database`.
+    fn on_database(&self, database: &str) -> Self {
+        let mut endpoint = self.endpoint.clone();
+        if let Endpoint::Server { database: name, .. } = &mut endpoint {
+            database.clone_into(name);
+        }
+        Self {
+            kind: Kind::Database(database.to_owned()),
+            dialect: self.dialect,
+            config: self.config.clone(),
+            endpoint,
+            row_security: self.row_security.clone(),
+        }
     }
 }
 
+/// TLS settings for the tools, in PostgreSQL's vocabulary (`disable` .. `verify-full`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Tls {
+    mode: Option<String>,
+    root_cert: Option<String>,
+    cert: Option<String>,
+    key: Option<String>,
+}
+
+impl Tls {
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    fn typed(
+        mode: laravel::config::database::SslMode,
+        root_cert: Option<&PathBuf>,
+        cert: Option<&PathBuf>,
+        key: Option<&PathBuf>,
+    ) -> Self {
+        use laravel::config::database::SslMode;
+        let mode = match mode {
+            SslMode::Disable => "disable",
+            SslMode::Prefer => "prefer",
+            SslMode::Require => "require",
+            SslMode::VerifyCa => "verify-ca",
+            SslMode::VerifyFull => "verify-full",
+        };
+        let path = |path: Option<&PathBuf>| path.map(|path| path.display().to_string());
+        Self {
+            mode: Some(mode.to_owned()),
+            root_cert: path(root_cert),
+            cert: path(cert),
+            key: path(key),
+        }
+    }
+
+    /// From URL query options: PostgreSQL's names (`sslmode`, `sslrootcert`, `sslcert`, `sslkey`)
+    /// or MySQL's (`ssl-mode`, `ssl-ca`, `ssl-cert`, `ssl-key`).
+    fn from_query(url: &url::Url) -> Self {
+        let mut tls = Self::default();
+        for (key, value) in url.query_pairs() {
+            let value = value.into_owned();
+            match key.as_ref() {
+                "sslmode" => tls.mode = Some(value),
+                "ssl-mode" | "ssl_mode" => tls.mode = Some(mysql_mode_to_pg(&value)),
+                "sslrootcert" | "ssl-ca" | "ssl_ca" => tls.root_cert = Some(value),
+                "sslcert" | "ssl-cert" | "ssl_cert" => tls.cert = Some(value),
+                "sslkey" | "ssl-key" | "ssl_key" => tls.key = Some(value),
+                _ => {}
+            }
+        }
+        tls
+    }
+}
+
+fn mysql_mode_to_pg(mode: &str) -> String {
+    match mode.to_ascii_uppercase().as_str() {
+        "DISABLED" => "disable",
+        "PREFERRED" => "prefer",
+        "REQUIRED" => "require",
+        "VERIFY_CA" => "verify-ca",
+        "VERIFY_IDENTITY" => "verify-full",
+        _ => return mode.to_ascii_lowercase(),
+    }
+    .to_owned()
+}
+
 /// How the command-line tools reach the database.
+#[derive(Clone)]
 enum Endpoint {
     Server {
         host: String,
         port: u16,
+        /// A Unix socket (a directory for PostgreSQL, a file for MySQL) instead of TCP.
+        socket: Option<PathBuf>,
         user: String,
         password: Option<String>,
         database: String,
-        sslmode: Option<String>,
+        tls: Tls,
     },
     File(PathBuf),
 }
@@ -344,35 +549,50 @@ impl Endpoint {
                 } else {
                     3306
                 };
+                let socket = parsed
+                    .query_pairs()
+                    .find(|(key, _)| key == "host" || key == "socket")
+                    .map(|(_, value)| PathBuf::from(value.into_owned()))
+                    .filter(|path| path.is_absolute());
                 Ok(Self::Server {
-                    host: parsed.host_str().ok_or_else(unsupported)?.to_owned(),
+                    host: parsed.host_str().unwrap_or_default().to_owned(),
                     port: parsed.port().unwrap_or(default_port),
+                    socket,
                     user: crate::cluster::percent_decode(parsed.username()),
                     password: parsed.password().map(crate::cluster::percent_decode),
                     database: parsed.path().trim_start_matches('/').to_owned(),
-                    sslmode: parsed
-                        .query_pairs()
-                        .find(|(key, _)| key == "sslmode" || key == "ssl-mode")
-                        .map(|(_, value)| value.into_owned()),
+                    tls: Tls::from_query(&parsed),
                 })
             }
             #[cfg(feature = "postgres")]
             Source::Postgres(options) => Ok(Self::Server {
                 host: options.host.clone(),
                 port: options.port,
+                socket: options.socket.clone(),
                 user: options.username.clone(),
                 password: options.password.clone(),
                 database: options.database.clone().unwrap_or_default(),
-                sslmode: None,
+                tls: Tls::typed(
+                    options.ssl_mode,
+                    options.ssl_root_cert.as_ref(),
+                    options.ssl_client_cert.as_ref(),
+                    options.ssl_client_key.as_ref(),
+                ),
             }),
             #[cfg(feature = "mysql")]
             Source::MySql(options) | Source::MariaDb(options) => Ok(Self::Server {
                 host: options.host.clone(),
                 port: options.port,
+                socket: options.socket.clone(),
                 user: options.username.clone(),
                 password: options.password.clone(),
                 database: options.database.clone().unwrap_or_default(),
-                sslmode: None,
+                tls: Tls::typed(
+                    options.ssl_mode,
+                    options.ssl_root_cert.as_ref(),
+                    options.ssl_client_cert.as_ref(),
+                    options.ssl_client_key.as_ref(),
+                ),
             }),
             #[cfg(feature = "sqlite")]
             Source::Sqlite(options) => Ok(Self::File(options.filename.clone())),
@@ -434,7 +654,11 @@ async fn pg_dump(target: &Target, path: &Path, tools: &Tools) -> Result<()> {
     if let Kind::Schema(schema) = &target.kind {
         command.arg(format!("--schema={schema}"));
     }
-    pg_connect(&mut command, &target.endpoint)?;
+    if target.row_security.is_some() {
+        // Forced row security refuses an unfiltered dump; as the tenant, every row is visible.
+        command.arg("--enable-row-security");
+    }
+    pg_connect(&mut command, target)?;
     run(command, "pg_dump").await
 }
 
@@ -446,42 +670,68 @@ async fn pg_restore(target: &Target, file: &Path, tools: &Tools) -> Result<()> {
         "--exit-on-error",
         "--single-transaction",
     ]);
-    pg_connect(&mut command, &target.endpoint)?;
+    pg_connect(&mut command, target)?;
     command.arg(file);
     run(command, "pg_restore").await
 }
 
 /// Connection options for `pg_dump`/`pg_restore`; the password goes in the environment.
-fn pg_connect(command: &mut Command, endpoint: &Endpoint) -> Result<()> {
+fn pg_connect(command: &mut Command, target: &Target) -> Result<()> {
+    let endpoint = &target.endpoint;
     let Endpoint::Server {
         host,
         port,
+        socket,
         user,
         password,
         database,
-        sslmode,
+        tls,
     } = endpoint
     else {
         return Err(TenancyError::Unsupported("pg_dump without a server".into()).into());
     };
+    let host = socket
+        .as_ref()
+        .map_or_else(|| host.clone(), |dir| dir.display().to_string());
     command
         .arg(format!("--host={host}"))
         .arg(format!("--port={port}"))
         .arg(format!("--username={user}"))
         .arg(format!("--dbname={database}"))
-        .arg("--no-password")
-        .env_remove("PGPASSWORD");
+        .arg("--no-password");
+    // Only this connection's settings: nothing inherited from the process environment.
+    for name in [
+        "PGPASSWORD",
+        "PGSSLMODE",
+        "PGSSLROOTCERT",
+        "PGSSLCERT",
+        "PGSSLKEY",
+        "PGSERVICE",
+        "PGOPTIONS",
+    ] {
+        command.env_remove(name);
+    }
+    if let Some(options) = &target.row_security {
+        command.env("PGOPTIONS", options);
+    }
     if let Some(password) = password {
         command.env("PGPASSWORD", password);
     }
-    if let Some(sslmode) = sslmode {
-        command.env("PGSSLMODE", sslmode);
+    for (name, value) in [
+        ("PGSSLMODE", &tls.mode),
+        ("PGSSLROOTCERT", &tls.root_cert),
+        ("PGSSLCERT", &tls.cert),
+        ("PGSSLKEY", &tls.key),
+    ] {
+        if let Some(value) = value {
+            command.env(name, value);
+        }
     }
     Ok(())
 }
 
 async fn mysqldump(target: &Target, path: &Path, tools: &Tools) -> Result<()> {
-    let (options, database) = mysql_options(&target.endpoint)?;
+    let (options, database) = mysql_options(&target.endpoint, is_mariadb(&target.config))?;
     let mut command = tools.command("mysqldump");
     command
         .arg(format!(
@@ -508,7 +758,7 @@ async fn mysqldump(target: &Target, path: &Path, tools: &Tools) -> Result<()> {
 }
 
 async fn mysql_restore(target: &Target, file: &Path, tools: &Tools) -> Result<()> {
-    let (options, database) = mysql_options(&target.endpoint)?;
+    let (options, database) = mysql_options(&target.endpoint, is_mariadb(&target.config))?;
     let mut command = tools.command("mysql");
     command
         .arg(format!(
@@ -531,30 +781,70 @@ fn is_mariadb(config: &ConnectionConfig) -> bool {
     }
 }
 
-/// A private options file with the connection and password (so it isn't on the command line),
-/// deleted when dropped.
-fn mysql_options(endpoint: &Endpoint) -> Result<(PrivateFile, String)> {
+/// A private options file with the connection, password and TLS settings (so none of it is on
+/// the command line), deleted when dropped.
+fn mysql_options(endpoint: &Endpoint, mariadb: bool) -> Result<(PrivateFile, String)> {
     let Endpoint::Server {
         host,
         port,
+        socket,
         user,
         password,
         database,
-        ..
+        tls,
     } = endpoint
     else {
         return Err(TenancyError::Unsupported("mysqldump without a server".into()).into());
     };
     let quote = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
-    let mut contents = format!(
-        "[client]\nhost={}\nport={port}\nuser={}\nprotocol=TCP\n",
-        quote(host),
-        quote(user)
-    );
-    if let Some(password) = password {
-        contents.push_str(&format!("password={}\n", quote(password)));
+    let mut lines = vec!["[client]".to_owned(), format!("user={}", quote(user))];
+    match socket {
+        Some(socket) => {
+            lines.push(format!("socket={}", quote(&socket.display().to_string())));
+            lines.push("protocol=SOCKET".to_owned());
+        }
+        None => {
+            lines.push(format!("host={}", quote(host)));
+            lines.push(format!("port={port}"));
+            lines.push("protocol=TCP".to_owned());
+        }
     }
+    if let Some(password) = password {
+        lines.push(format!("password={}", quote(password)));
+    }
+    lines.extend(mysql_tls(tls, mariadb, &quote));
+    let mut contents = lines.join("\n");
+    contents.push('\n');
     Ok((PrivateFile::new(&contents)?, database.clone()))
+}
+
+/// TLS options for MySQL's client (`ssl-mode`) or MariaDB's (`ssl`, `ssl-verify-server-cert`).
+fn mysql_tls(tls: &Tls, mariadb: bool, quote: &dyn Fn(&str) -> String) -> Vec<String> {
+    let mut lines = Vec::new();
+    match (tls.mode.as_deref(), mariadb) {
+        (Some("disable"), false) => lines.push("ssl-mode=DISABLED".to_owned()),
+        (Some("prefer" | "allow"), false) => lines.push("ssl-mode=PREFERRED".to_owned()),
+        (Some("require"), false) => lines.push("ssl-mode=REQUIRED".to_owned()),
+        (Some("verify-ca"), false) => lines.push("ssl-mode=VERIFY_CA".to_owned()),
+        (Some("verify-full"), false) => lines.push("ssl-mode=VERIFY_IDENTITY".to_owned()),
+        (Some("disable"), true) => lines.push("skip-ssl".to_owned()),
+        (Some("require"), true) => lines.push("ssl".to_owned()),
+        (Some("verify-ca" | "verify-full"), true) => {
+            lines.push("ssl".to_owned());
+            lines.push("ssl-verify-server-cert".to_owned());
+        }
+        _ => {}
+    }
+    for (name, value) in [
+        ("ssl-ca", &tls.root_cert),
+        ("ssl-cert", &tls.cert),
+        ("ssl-key", &tls.key),
+    ] {
+        if let Some(value) = value {
+            lines.push(format!("{name}={}", quote(value)));
+        }
+    }
+    lines
 }
 
 async fn sqlite_backup(target: &Target, path: &Path) -> Result<()> {
@@ -579,8 +869,23 @@ fn sqlite_restore(target: &Target, file: &Path) -> Result<()> {
     let Endpoint::File(path) = &target.endpoint else {
         return Err(TenancyError::Unsupported("SQLite without a file".into()).into());
     };
+    let mut header = [0u8; 16];
+    let valid = std::fs::File::open(file)
+        .and_then(|mut source| std::io::Read::read_exact(&mut source, &mut header))
+        .is_ok()
+        && &header == b"SQLite format 3\0";
+    if !valid {
+        return Err(
+            TenancyError::Config(format!("`{}` isn't a SQLite database", file.display())).into(),
+        );
+    }
+    // Copied next to the database first, then renamed over it: the tenant's file is replaced in
+    // one step, never left half-written.
     let staging = path.with_extension("sqlite.restoring");
-    std::fs::copy(file, &staging).map_err(io)?;
+    if let Err(error) = std::fs::copy(file, &staging) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(io(error));
+    }
     for suffix in ["-wal", "-shm"] {
         let mut stale = path.as_os_str().to_owned();
         stale.push(suffix);
@@ -687,19 +992,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mysql_options_keep_the_password_off_the_command_line() {
-        let endpoint = Endpoint::Server {
+    fn server(tls: Tls) -> Endpoint {
+        Endpoint::Server {
             host: "db".into(),
             port: 3307,
+            socket: None,
             user: "app".into(),
             password: Some("s3\"cret".into()),
             database: "tenant_1".into(),
-            sslmode: None,
-        };
-        let (file, database) = mysql_options(&endpoint).unwrap();
+            tls,
+        }
+    }
+
+    #[test]
+    fn mysql_options_keep_the_password_off_the_command_line() {
+        let (file, database) = mysql_options(&server(Tls::default()), false).unwrap();
         let contents = std::fs::read_to_string(file.path()).unwrap();
         assert!(contents.contains("password=\"s3\\\"cret\""), "{contents}");
+        assert!(contents.contains("protocol=TCP"));
         assert_eq!(database, "tenant_1");
         #[cfg(unix)]
         {
@@ -713,9 +1023,27 @@ mod tests {
     }
 
     #[test]
-    fn url_endpoints_decode_credentials() {
+    fn tls_settings_reach_the_mysql_and_mariadb_clients() {
+        let tls = Tls {
+            mode: Some("verify-full".into()),
+            root_cert: Some("/etc/ca.pem".into()),
+            cert: None,
+            key: None,
+        };
+        let (mysql, _) = mysql_options(&server(tls.clone()), false).unwrap();
+        let mysql = std::fs::read_to_string(mysql.path()).unwrap();
+        assert!(mysql.contains("ssl-mode=VERIFY_IDENTITY"), "{mysql}");
+        assert!(mysql.contains("ssl-ca=\"/etc/ca.pem\""), "{mysql}");
+        let (mariadb, _) = mysql_options(&server(tls), true).unwrap();
+        let mariadb = std::fs::read_to_string(mariadb.path()).unwrap();
+        assert!(mariadb.contains("\nssl\n") && mariadb.contains("ssl-verify-server-cert"));
+        assert!(!mariadb.contains("ssl-mode"), "{mariadb}");
+    }
+
+    #[test]
+    fn url_endpoints_decode_credentials_and_tls() {
         let config = ConnectionConfig::new(
-            "postgres://us%40er:p%2Fss@db.internal:6432/tenant_7?sslmode=require",
+            "postgres://us%40er:p%2Fss@db.internal:6432/tenant_7?sslmode=verify-full&sslrootcert=/ca.pem",
         );
         let Endpoint::Server {
             host,
@@ -723,7 +1051,8 @@ mod tests {
             user,
             password,
             database,
-            sslmode,
+            tls,
+            ..
         } = Endpoint::of(&config).unwrap()
         else {
             panic!("a server");
@@ -732,6 +1061,29 @@ mod tests {
         assert_eq!(user, "us@er");
         assert_eq!(password.as_deref(), Some("p/ss"));
         assert_eq!(database, "tenant_7");
-        assert_eq!(sslmode.as_deref(), Some("require"));
+        assert_eq!(tls.mode.as_deref(), Some("verify-full"));
+        assert_eq!(tls.root_cert.as_deref(), Some("/ca.pem"));
+        let mysql = url::Url::parse("mysql://u@h/d?ssl-mode=VERIFY_CA&ssl-ca=/ca.pem").unwrap();
+        assert_eq!(Tls::from_query(&mysql).mode.as_deref(), Some("verify-ca"));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn typed_options_keep_their_tls() {
+        let mut options = laravel::config::database::PostgresOptions::new();
+        options.ssl_mode = laravel::config::database::SslMode::VerifyFull;
+        options.ssl_root_cert = Some("/etc/ca.pem".into());
+        let config = ConnectionConfig::postgres(options);
+        let Endpoint::Server { tls, .. } = Endpoint::of(&config).unwrap() else {
+            panic!("a server");
+        };
+        assert_eq!(tls.mode.as_deref(), Some("verify-full"));
+        assert_eq!(tls.root_cert.as_deref(), Some("/etc/ca.pem"));
+    }
+
+    #[test]
+    fn side_names_fit_the_identifier_limit() {
+        assert_eq!(side_name("tenant_1"), "tenant_1_restoring");
+        assert_eq!(side_name(&"x".repeat(63)).len(), 63);
     }
 }

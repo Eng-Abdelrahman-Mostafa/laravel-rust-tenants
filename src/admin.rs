@@ -160,6 +160,28 @@ impl DatabaseAdmin {
         }
     }
 
+    /// Rename a PostgreSQL database (`ALTER DATABASE .. RENAME TO ..`). Nothing may be connected
+    /// to it.
+    ///
+    /// # Errors
+    ///
+    /// Fails for other dialects, invalid names, or when the rename fails.
+    pub async fn rename_database(&self, from: &str, to: &str) -> Result<()> {
+        if self.dialect()? != Dialect::Postgres {
+            return Err(
+                TenancyError::Unsupported("renaming a database outside PostgreSQL".into()).into(),
+            );
+        }
+        let connection = self.admin_connection()?;
+        let sql = format!(
+            "ALTER DATABASE {} RENAME TO {}",
+            quote_identifier(Driver::Postgres, from)?,
+            quote_identifier(Driver::Postgres, to)?
+        );
+        connection.query(trusted(sql)).unprepared().await?;
+        Ok(())
+    }
+
     /// Databases whose names start with `prefix`.
     ///
     /// # Errors
