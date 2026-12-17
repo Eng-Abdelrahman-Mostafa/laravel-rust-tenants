@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-tenants"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Multi-tenancy for Laravel Rust: tenant identification, scoped bootstrappers, database/schema/RLS/hybrid isolation, read replicas, automatic PostgreSQL primary failover, provisioning, promotion and tenant-aware CLI."
@@ -24,10 +24,10 @@ redis = ["laravel-rust/redis"]
 s3 = ["laravel-rust/s3"]
 
 [dependencies]
-laravel-rust = { version = "=0.3.0", default-features = false }
+laravel-rust = { version = "=0.4.0", default-features = false }
 # The migrator that runs a tenant-only migration set lives in the database crate; the `laravel`
 # facade re-exports `Migrations` but not `Migrator`. Pinned to the facade's exact version.
-laravel_database = { package = "laravel-rust-database", version = "=0.3.0", default-features = false }
+laravel_database = { package = "laravel-rust-database", version = "=0.4.0", default-features = false }
 async-trait = "0.1"
 base64 = "0.22"
 futures = "0.3"
