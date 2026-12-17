@@ -29,6 +29,9 @@ pub fn register(app: &mut Registrar) {
     commands.add::<RunForTenants>();
     commands.add::<TenantMaintenance>();
     commands.add::<PurgeTenant>();
+    commands.add::<BackupTenants>();
+    commands.add::<RestoreTenant>();
+    commands.add::<TenantUsage>();
     commands.add::<PromoteTenant>();
     commands.add::<ListReplicas>();
     commands.add::<ClusterStatus>();
@@ -592,6 +595,142 @@ impl PurgeTenant {
             console.line(format!("  {step}"));
         }
         console.success(format!("Tenant {} purged.", plan.tenant.id));
+        Ok(0)
+    }
+}
+
+/// Back up tenants: one dump plus a JSON manifest each, in `--dir`. See
+/// [`tenancy::backup`](crate::backup).
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:backup")]
+pub struct BackupTenants {
+    #[command(flatten)]
+    selection: TenantSelection,
+    /// Where the backups go (created, owner-only, when missing).
+    #[arg(long, value_name = "DIR")]
+    dir: std::path::PathBuf,
+    /// The directory of pg_dump or mysqldump, when they aren't on PATH.
+    #[arg(long, value_name = "DIR")]
+    bindir: Option<std::path::PathBuf>,
+}
+
+#[laravel::console::command]
+impl BackupTenants {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let tenants = self.selection.resolve(&tenancy).await?;
+        let tools = crate::backup::Tools {
+            bindir: self.bindir,
+        };
+        let mut failed = 0;
+        for tenant in &tenants {
+            match crate::backup::backup(&tenancy, tenant, &self.dir, &tools).await {
+                Ok(manifest) => console.line(format!(
+                    "  {}: {} ({} bytes)",
+                    tenant.id, manifest.file, manifest.bytes
+                )),
+                Err(error) => {
+                    failed += 1;
+                    console.error(format!("  {}: {error}", tenant.id));
+                }
+            }
+        }
+        if failed > 0 {
+            console.error(format!("{failed} of {} backups failed.", tenants.len()));
+            return Ok(1);
+        }
+        console.success(format!("{} tenants backed up.", tenants.len()));
+        Ok(0)
+    }
+}
+
+/// Restore one tenant from a backup file (its `.json` manifest must sit next to it).
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:restore")]
+pub struct RestoreTenant {
+    /// The tenant to restore into.
+    #[arg(long = "tenant", value_name = "ID")]
+    tenant: String,
+    /// The backup's data file.
+    #[arg(long, value_name = "FILE")]
+    file: std::path::PathBuf,
+    /// Drop the tenant's current tables first. Without it, a tenant with tables is refused.
+    #[arg(long)]
+    replace: bool,
+    /// The directory of pg_restore or mysql, when they aren't on PATH.
+    #[arg(long, value_name = "DIR")]
+    bindir: Option<std::path::PathBuf>,
+}
+
+#[laravel::console::command]
+impl RestoreTenant {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let id = TenantId::parse(tenancy.config().id_kind, self.tenant.trim())?;
+        let tenant = tenancy.store().find_or_fail(&id).await?;
+        let tools = crate::backup::Tools {
+            bindir: self.bindir,
+        };
+        crate::backup::restore(&tenancy, &tenant, &self.file, self.replace, &tools).await?;
+        console.success(format!(
+            "Tenant {} restored from {}.",
+            tenant.id,
+            self.file.display()
+        ));
+        Ok(0)
+    }
+}
+
+/// Database (and with `--files`, file) usage of tenants, against their quotas.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:usage")]
+pub struct TenantUsage {
+    #[command(flatten)]
+    selection: TenantSelection,
+    /// Also count each tenant's files (one size lookup per object in a bucket).
+    #[arg(long)]
+    files: bool,
+    /// Exit with 1 when a tenant is over its quota (for a scheduled check).
+    #[arg(long)]
+    fail_over_quota: bool,
+}
+
+#[laravel::console::command]
+impl TenantUsage {
+    async fn handle(self, console: &mut Console) -> Result<u8> {
+        let tenancy = tenancy().await?;
+        let tenants = self.selection.resolve(&tenancy).await?;
+        let bytes = |value: Option<u64>| value.map_or_else(|| "-".to_owned(), |b| b.to_string());
+        let mut rows = Vec::with_capacity(tenants.len());
+        let mut over = 0;
+        for tenant in &tenants {
+            let usage = crate::usage::measure(&tenancy, tenant, self.files).await?;
+            let exceeded = crate::usage::Quota::of(tenant).check(&usage);
+            if !exceeded.is_empty() {
+                over += 1;
+            }
+            rows.push([
+                usage.tenant.clone(),
+                bytes(usage.database_bytes),
+                bytes(usage.storage_bytes),
+                bytes(usage.files),
+                exceeded
+                    .iter()
+                    .map(|over| format!("{} > {}", over.resource, over.limit))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ]);
+        }
+        console.table(
+            ["ID", "Database bytes", "File bytes", "Files", "Over quota"],
+            rows,
+        );
+        if over > 0 {
+            console.warn(format!("{over} tenants are over their quota."));
+            if self.fail_over_quota {
+                return Ok(1);
+            }
+        }
         Ok(0)
     }
 }

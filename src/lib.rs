@@ -53,6 +53,7 @@ pub mod store;
 pub mod sync;
 mod tenancy;
 pub mod testing;
+pub mod usage;
 
 pub use bootstrap::{Bootstrapper, Scope};
 pub use config::TenancyConfig;
