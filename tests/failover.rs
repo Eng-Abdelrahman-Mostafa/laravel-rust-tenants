@@ -822,3 +822,89 @@ async fn a_promoted_replica_does_not_wait_for_a_missing_replica() {
     })
     .await;
 }
+
+/// With no waiting for a primary (`TENANCY_FAILOVER_WAIT=0`), work that starts while the primary
+/// is down fails; `run_with_retry` runs it again in a new scope until the promoted replica takes
+/// it.
+#[cfg(feature = "redis")]
+#[tokio::test(flavor = "multi_thread")]
+async fn work_interrupted_by_a_failover_is_retried_on_the_new_primary() {
+    let Some(redis) = common::env("TENANCY_TEST_REDIS_URL") else {
+        common::skip("TENANCY_TEST_REDIS_URL isn't set (run scripts/test-services.sh up)");
+        return;
+    };
+    let Some(servers) = start_servers("r", 1) else {
+        return;
+    };
+    let app = app(
+        &servers,
+        "retry",
+        vec![
+            ("TENANCY_FAILOVER", "auto".to_owned()),
+            ("TENANCY_FAILOVER_AFTER", "2".to_owned()),
+            ("TENANCY_FAILOVER_WAIT", "0".to_owned()),
+            ("REDIS_URL", redis),
+            ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
+        ],
+    )
+    .create();
+    common::with_central(&app, "retry", async |tenancy: Tenancy| {
+        let acme = Provisioner::new(tenancy.clone())
+            .provision(Tenant::new(0))
+            .await
+            .unwrap();
+        let acme_db = tenancy::bootstrap::database::database_name(&tenancy, &acme).unwrap();
+        tenancy.run(acme.clone(), add_note("first")).await.unwrap();
+        tenancy.replicas().check().await;
+        servers.kill(0);
+
+        // Without retrying, the write fails: no primary answers and nothing waits for one.
+        assert!(!matches!(
+            tenancy.run(acme.clone(), try_add_note("lost")).await,
+            Ok(Ok(()))
+        ));
+
+        let mut attempts = 0;
+        tenancy
+            .run_with_retry(
+                acme.clone(),
+                tenancy::retry::Retry::new()
+                    .attempts(100)
+                    .backoff(Duration::from_millis(200), Duration::from_millis(200)),
+                || {
+                    attempts += 1;
+                    try_add_note("retried")
+                },
+            )
+            .await
+            .expect("retried until the promoted replica took the write");
+        assert!(attempts > 1, "the first attempts failed");
+        assert!(!servers.in_recovery(1), "n1 was promoted");
+        assert_eq!(
+            servers.psql(1, &acme_db, "SELECT body FROM notes ORDER BY id"),
+            "first\nretried"
+        );
+
+        // An error that isn't transient is returned at once.
+        let mut calls = 0;
+        let refused = tenancy
+            .run_with_retry(acme.clone(), tenancy::retry::Retry::new(), || {
+                calls += 1;
+                async { Err::<(), _>(laravel::Error::msg("not a database error")) }
+            })
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(calls, 1);
+    })
+    .await;
+}
+
+async fn try_add_note(body: &str) -> laravel::Result<()> {
+    laravel::db::manager()
+        .default_connection()?
+        .query("INSERT INTO notes (body) VALUES ($1)")
+        .bind(body.to_owned())
+        .statement()
+        .await
+        .map(|_| ())
+}

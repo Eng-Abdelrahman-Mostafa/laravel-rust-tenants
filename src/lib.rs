@@ -41,6 +41,7 @@ pub mod rate_limit;
 pub mod registry;
 pub mod replicas;
 pub mod resolver;
+pub mod retry;
 pub mod rls;
 pub mod runner;
 pub mod schedule;
