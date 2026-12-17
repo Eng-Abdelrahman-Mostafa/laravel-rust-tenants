@@ -26,7 +26,7 @@ All notable changes to this project are documented here. The format follows
 - `tenancy::usage` and `tenants:usage`: a tenant's database or schema size and its files, against
   a `Quota` kept in its data (`--fail-over-quota` for scheduled checks).
 - `tenancy-agent`: the package's commands as a standalone binary for database hosts
-  (`cargo install laravel-rust-tenants --bin tenancy-agent`).
+  (`cargo install laravel-rust-tenants --bin tenancy-agent --features redis`).
 - `DatabaseAdmin::rename_database` (PostgreSQL).
 - `examples/failover`: a tenant API on a local primary and two replicas that keeps taking writes
   while the primary is killed.

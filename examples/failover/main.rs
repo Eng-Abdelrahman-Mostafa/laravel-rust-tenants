@@ -12,7 +12,8 @@
 //! curl -X POST -H 'x-note: before' http://acme.localhost:8000/api/notes
 //! examples/failover/cluster.sh kill 0        # the primary dies
 //! curl -X POST -H 'x-note: during' http://acme.localhost:8000/api/notes   # held, then succeeds
-//! curl http://acme.localhost:8000/api/notes
+//! curl http://acme.localhost:8000/api/notes   # reads go to replicas: for a moment after a
+//!                                             # promotion one may not have the newest write yet
 //! curl http://localhost:8000/metrics         # tenancy_cluster_primary now names a replica
 //! cargo run --example failover --features redis -- tenants:cluster
 //!

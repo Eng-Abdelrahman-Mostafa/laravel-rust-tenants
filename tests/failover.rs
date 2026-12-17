@@ -637,6 +637,11 @@ async fn automatic_failover_rejoin_and_switch_back() {
              included) did it"
         );
         // Whichever monitor promoted, its statuses show the new primary as one at once.
+        let promoter = [&tenancy, &first, &second]
+            .into_iter()
+            .filter(|monitor| monitor.metrics().failover.promotions == 1)
+            .count();
+        assert_eq!(promoter, 1, "exactly one monitor promoted");
         for monitor in [&tenancy, &first, &second] {
             if monitor.metrics().failover.promotions == 1 {
                 let roles = monitor.replicas().cluster().statuses();

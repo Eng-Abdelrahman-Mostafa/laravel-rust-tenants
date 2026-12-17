@@ -381,9 +381,10 @@ the metrics endpoint.
 
 On MySQL or MariaDB, leave `TENANCY_FAILOVER` off (the application refuses to start with it on)
 and give the package one stable endpoint that your failover tooling moves: a managed service's
-writer endpoint, ProxySQL, MySQL Router or a virtual IP. Read replicas, health checks, lag-based
-rotation and [retrying interrupted work](#retrying-interrupted-work) work on MySQL as they do on
-PostgreSQL.
+writer endpoint, ProxySQL, MySQL Router or a virtual IP. Read hosts and their up/down health
+checks still apply (the replication-lag check is PostgreSQL only), and
+[retrying](#retrying-interrupted-work) classifies connection errors, deadlocks and read-only
+rejections on any backend; the replica and failover tests run on PostgreSQL.
 
 ```sh
 DATABASE_URL=postgres://app:secret@db-1/app     # the preferred primary (or TENANCY_PRIMARY_HOST)
@@ -558,7 +559,7 @@ environment (the same `DATABASE_URL`, `TENANCY_READ_HOSTS`, `TENANCY_FAILOVER`, 
 and Redis settings as the application, or a `.env` in its working directory):
 
 ```sh
-cargo install laravel-rust-tenants --bin tenancy-agent
+cargo install laravel-rust-tenants --bin tenancy-agent --features redis
 tenancy-agent tenants:cluster:agent --server db-1:5432 --data-dir /var/lib/postgresql/17/main
 tenancy-agent tenants:cluster --strict
 ```
