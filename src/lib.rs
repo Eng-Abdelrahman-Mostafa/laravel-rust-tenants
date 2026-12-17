@@ -11,6 +11,8 @@
 //! - [`replicas`] spreads reads over healthy read replicas, and [`cluster`] follows, promotes,
 //!   fences and rejoins the PostgreSQL primary (`TENANCY_FAILOVER`).
 
+#![doc(html_logo_url = "https://raw.githubusercontent.com/Eng-Abdelrahman-Mostafa/laravel-rust-tenants/main/assets/logo.png")]
+#![doc(html_favicon_url = "https://raw.githubusercontent.com/Eng-Abdelrahman-Mostafa/laravel-rust-tenants/main/assets/logo.png")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
