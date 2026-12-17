@@ -608,6 +608,28 @@ async fn automatic_failover_rejoin_and_switch_back() {
             [format!("PrimaryPromoted {promoted}")],
             "two monitors, one promotion, one event"
         );
+        assert_eq!(
+            [&tenancy, &first, &second]
+                .iter()
+                .map(|monitor| monitor.metrics().failover.promotions)
+                .sum::<u64>(),
+            1,
+            "the promotion is counted once, by whichever monitor (the app's own check loop \
+             included) did it"
+        );
+        let text = first.metrics().to_prometheus();
+        assert!(
+            text.contains(&format!(
+                "tenancy_cluster_primary{{server=\"{promoted}\"}} 1"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "tenancy_cluster_role{{server=\"{n0}\",role=\"down\"}} 1"
+            )),
+            "{text}"
+        );
         let (new, other) = if promoted == n1 { (1, 2) } else { (2, 1) };
         held.await
             .unwrap()

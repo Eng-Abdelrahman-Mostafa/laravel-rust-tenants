@@ -443,6 +443,14 @@ impl ReplicaMonitor {
         self.targets.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The last known health of every replica, sorted by server.
+    #[must_use]
+    pub fn statuses(&self) -> Vec<ReplicaStatus> {
+        let mut statuses: Vec<ReplicaStatus> = self.lock_statuses().values().cloned().collect();
+        statuses.sort_by(|a, b| a.replica.cmp(&b.replica));
+        statuses
+    }
+
     fn lock_statuses(&self) -> std::sync::MutexGuard<'_, HashMap<String, ReplicaStatus>> {
         self.statuses.lock().unwrap_or_else(PoisonError::into_inner)
     }

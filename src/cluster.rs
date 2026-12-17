@@ -852,6 +852,9 @@ pub struct Cluster {
     observed: Mutex<Option<String>>,
     /// Events of actions taken under a lock, dispatched once the lock is released.
     pending: Mutex<Vec<Happened>>,
+    promotions: std::sync::atomic::AtomicU64,
+    switchovers: std::sync::atomic::AtomicU64,
+    fences: std::sync::atomic::AtomicU64,
 }
 
 /// An event waiting for [`Cluster::flush_events`].
@@ -889,10 +892,30 @@ impl Cluster {
             warned_unshared: std::sync::atomic::AtomicBool::new(false),
             observed: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
+            promotions: std::sync::atomic::AtomicU64::new(0),
+            switchovers: std::sync::atomic::AtomicU64::new(0),
+            fences: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// What this process did to the cluster since it started.
+    #[must_use]
+    pub fn counters(&self) -> crate::metrics::FailoverCounters {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::metrics::FailoverCounters {
+            promotions: self.promotions.load(Relaxed),
+            switchovers: self.switchovers.load(Relaxed),
+            fences: self.fences.load(Relaxed),
         }
     }
 
     fn happened(&self, event: Happened) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match &event {
+            Happened::Promoted(_) => self.promotions.fetch_add(1, Relaxed),
+            Happened::SwitchedOver(_) => self.switchovers.fetch_add(1, Relaxed),
+            Happened::Fenced(_) => self.fences.fetch_add(1, Relaxed),
+        };
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

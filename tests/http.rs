@@ -206,6 +206,7 @@ async fn every_resolver_identifies_tenants_over_http() {
                     .group(|route| {
                         route.get("/sub", async || whoami());
                     });
+                route.get("/metrics", tenancy::metrics::prometheus);
                 route
                     .middleware(InitializeTenancy::new().resolver(PathResolver::new().segment(1)))
                     .group(|route| {
@@ -367,6 +368,24 @@ async fn every_resolver_identifies_tenants_over_http() {
         )
         .await;
         missing(client.get("http://api.test/chain").await);
+
+        // The metrics route: Prometheus text, with the pools this test opened.
+        let metrics = client.get("http://central.test/metrics").await;
+        metrics.assert_status(200);
+        assert!(
+            metrics
+                .header("content-type")
+                .is_some_and(|value| value.starts_with("text/plain; version=0.0.4")),
+        );
+        let body = metrics.text();
+        assert!(body.contains("# TYPE tenancy_pools_open gauge"), "{body}");
+        let open: usize = body
+            .lines()
+            .find_map(|line| line.strip_prefix("tenancy_pools_open "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(open >= 1, "the tenants above opened pools: {body}");
     })
     .await;
 }

@@ -28,6 +28,7 @@ pub mod events;
 pub mod hybrid;
 pub mod id;
 pub mod impersonation;
+pub mod metrics;
 pub mod middleware;
 pub mod migrate;
 pub mod migrations;

@@ -243,6 +243,24 @@ impl Tenancy {
         &self.inner.registry
     }
 
+    /// A snapshot of this process's pools, replica health and cluster state, for dashboards and
+    /// alerts. See [`tenancy::metrics`](crate::metrics).
+    #[must_use]
+    pub fn metrics(&self) -> crate::metrics::Snapshot {
+        let registry = self.registry();
+        let cluster = self.replicas().cluster();
+        crate::metrics::Snapshot {
+            pools_open: registry.open(),
+            pools_max: self.config().database.max_open_pools,
+            pool_evictions: registry.evictions(),
+            replicas: self.replicas().statuses(),
+            cluster: cluster.statuses(),
+            primary: cluster.primary(),
+            failover_mode: cluster.settings().mode,
+            failover: cluster.counters(),
+        }
+    }
+
     /// Read-replica health and routing. See [`tenancy::replicas`](crate::replicas).
     #[must_use]
     pub fn replicas(&self) -> &Arc<crate::replicas::ReplicaMonitor> {
