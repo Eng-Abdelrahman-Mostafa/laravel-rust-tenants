@@ -136,9 +136,12 @@ impl DatabaseAdmin {
                 for suffix in ["", "-wal", "-shm", "-journal"] {
                     let mut file = path.clone().into_os_string();
                     file.push(suffix);
-                    let file = std::path::PathBuf::from(file);
-                    if file.exists() {
-                        std::fs::remove_file(file).map_err(laravel::Error::from)?;
+                    // A pool closing meanwhile can checkpoint and delete the companions itself.
+                    match std::fs::remove_file(std::path::PathBuf::from(file)) {
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(laravel::Error::from(error));
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())

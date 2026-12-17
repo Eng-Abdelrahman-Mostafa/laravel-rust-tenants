@@ -15,6 +15,7 @@
 #![warn(missing_docs)]
 
 pub mod admin;
+pub mod backup;
 pub mod bootstrap;
 pub mod broadcast;
 pub mod cache;
