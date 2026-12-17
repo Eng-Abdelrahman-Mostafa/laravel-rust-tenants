@@ -848,6 +848,18 @@ pub struct Cluster {
     /// The primary the managed connections point at.
     applied: Mutex<Option<String>>,
     warned_unshared: std::sync::atomic::AtomicBool,
+    /// The primary this process last reported, for [`PrimaryChanged`](crate::events::PrimaryChanged).
+    observed: Mutex<Option<String>>,
+    /// Events of actions taken under a lock, dispatched once the lock is released.
+    pending: Mutex<Vec<Happened>>,
+}
+
+/// An event waiting for [`Cluster::flush_events`].
+#[derive(Debug)]
+enum Happened {
+    Promoted(crate::events::PrimaryPromoted),
+    SwitchedOver(crate::events::PrimarySwitchedOver),
+    Fenced(crate::events::ServerFenced),
 }
 
 impl std::fmt::Debug for Cluster {
@@ -875,6 +887,51 @@ impl Cluster {
             originals: Mutex::new(HashMap::new()),
             applied: Mutex::new(None),
             warned_unshared: std::sync::atomic::AtomicBool::new(false),
+            observed: Mutex::new(None),
+            pending: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn happened(&self, event: Happened) {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event);
+    }
+
+    /// Dispatch what happened since the last call, plus [`PrimaryChanged`] when the primary this
+    /// process uses changed. Runs with no lock held, so listeners can't stall a failover.
+    ///
+    /// [`PrimaryChanged`]: crate::events::PrimaryChanged
+    async fn flush_events(&self) {
+        let changed = {
+            let current = self.primary();
+            let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+            let changed = match (observed.as_ref(), current.as_ref()) {
+                (Some(previous), Some(primary)) if previous != primary => {
+                    Some(crate::events::PrimaryChanged {
+                        previous: previous.clone(),
+                        primary: primary.clone(),
+                    })
+                }
+                _ => None,
+            };
+            if current.is_some() {
+                *observed = current;
+            }
+            changed
+        };
+        let pending =
+            std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
+        for event in pending {
+            match event {
+                Happened::Promoted(event) => crate::events::notify(event).await,
+                Happened::SwitchedOver(event) => crate::events::notify(event).await,
+                Happened::Fenced(event) => crate::events::notify(event).await,
+            }
+        }
+        if let Some(event) = changed {
+            crate::events::notify(event).await;
         }
     }
 
@@ -1082,6 +1139,11 @@ impl Cluster {
     /// Check every server, decide the primary, fence, promote or switch back as the settings
     /// say, and point the managed connections at the primary. `shared` coordinates processes.
     pub(crate) async fn refresh(&self, shared: Option<&laravel::cache::Repository>, force: bool) {
+        self.refresh_locked_parts(shared, force).await;
+        self.flush_events().await;
+    }
+
+    async fn refresh_locked_parts(&self, shared: Option<&laravel::cache::Repository>, force: bool) {
         if self.layout().is_none() {
             return;
         }
@@ -1324,10 +1386,15 @@ impl Cluster {
         }
         .await;
         match outcome {
-            Ok(()) => tracing::warn!(
-                server = key,
-                "fenced a primary that lost the election (read-only)"
-            ),
+            Ok(()) => {
+                tracing::warn!(
+                    server = key,
+                    "fenced a primary that lost the election (read-only)"
+                );
+                self.happened(Happened::Fenced(crate::events::ServerFenced {
+                    server: key.to_owned(),
+                }));
+            }
             Err(error) => tracing::error!(server = key, %error, "couldn't fence a stale primary"),
         }
     }
@@ -1402,13 +1469,15 @@ impl Cluster {
         let target = candidate(&self.settings, &members, &election, &probes)?;
         let old = election.primary.clone().unwrap_or_default();
         self.promote_server(&target).await?;
-        self.after_promotion(
-            store,
-            &target,
-            &old,
-            format!("{old} failed {failures} checks in a row; promoted {target}"),
-        )
-        .await
+        let reason = format!("{old} failed {failures} checks in a row; promoted {target}");
+        self.after_promotion(store, &target, &old, reason.clone())
+            .await?;
+        self.happened(Happened::Promoted(crate::events::PrimaryPromoted {
+            previous: (!old.is_empty()).then_some(old),
+            primary: target,
+            reason,
+        }));
+        Ok(())
     }
 
     /// Wait for `target` to replay what it received, then promote it.
@@ -1573,10 +1642,21 @@ impl Cluster {
         {
             return Err("another process is promoting or switching over".into());
         }
+        let previous = self.primary();
         let result = self.switchover_locked(shared, &target).await;
         if let Some(lock) = &lock {
             let _ = lock.release().await;
         }
+        if result.is_ok()
+            && let Some(previous) = previous
+            && previous != target
+        {
+            self.happened(Happened::SwitchedOver(crate::events::PrimarySwitchedOver {
+                previous,
+                primary: target.clone(),
+            }));
+        }
+        self.flush_events().await;
         result.map(|()| target)
     }
 

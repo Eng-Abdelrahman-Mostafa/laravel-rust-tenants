@@ -27,6 +27,52 @@ use tenancy::{Tenancy, TenancyConfig, TenancyServiceProvider, Tenant};
 
 const ADMIN: &str = "lrt_admin";
 
+/// Cluster events seen by the automatic failover test, as `Name detail`.
+static EVENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn events_named(prefix: &str) -> Vec<String> {
+    EVENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
+fn push_event(line: String) {
+    EVENTS.lock().unwrap().push(line);
+}
+
+fn record_cluster_events(events: &mut laravel::event::Dispatcher) {
+    use laravel::event::Event;
+    use tenancy::events::{
+        PrimaryChanged, PrimaryPromoted, PrimarySwitchedOver, ReplicaHealthChanged, ServerFenced,
+    };
+    events
+        .listen(async |event: Event<PrimaryPromoted>| {
+            push_event(format!("PrimaryPromoted {}", event.primary));
+        })
+        .listen(async |event: Event<PrimarySwitchedOver>| {
+            push_event(format!(
+                "PrimarySwitchedOver {} {}",
+                event.previous, event.primary
+            ));
+        })
+        .listen(async |event: Event<ServerFenced>| {
+            push_event(format!("ServerFenced {}", event.server));
+        })
+        .listen(async |event: Event<PrimaryChanged>| {
+            push_event(format!("PrimaryChanged {}", event.primary));
+        })
+        .listen(async |event: Event<ReplicaHealthChanged>| {
+            push_event(format!(
+                "ReplicaHealthChanged {} {}",
+                event.replica, event.healthy
+            ));
+        });
+}
+
 /// A primary (`n0`) and replicas (`n1`, ...), stopped and deleted on drop.
 struct Servers {
     bindir: PathBuf,
@@ -499,6 +545,7 @@ async fn automatic_failover_rejoin_and_switch_back() {
             ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
         ],
     )
+    .with_events(|events, _| record_cluster_events(events))
     .create();
     common::with_central(&app, "auto", async |tenancy: Tenancy| {
         let provisioner = Provisioner::new(tenancy.clone());
@@ -556,6 +603,11 @@ async fn automatic_failover_rejoin_and_switch_back() {
             .filter(|node| !servers.in_recovery(**node))
             .count();
         assert_eq!(out_of_recovery, 1, "exactly one replica was promoted");
+        assert_eq!(
+            events_named("PrimaryPromoted"),
+            [format!("PrimaryPromoted {promoted}")],
+            "two monitors, one promotion, one event"
+        );
         let (new, other) = if promoted == n1 { (1, 2) } else { (2, 1) };
         held.await
             .unwrap()
@@ -590,6 +642,20 @@ async fn automatic_failover_rejoin_and_switch_back() {
         assert_eq!(
             servers.psql(0, "postgres", "SHOW default_transaction_read_only"),
             "on"
+        );
+
+        assert!(
+            events_named("ServerFenced").contains(&format!("ServerFenced {n0}")),
+            "{:?}",
+            EVENTS.lock().unwrap()
+        );
+        let changed = events_named("PrimaryChanged");
+        assert!(!changed.is_empty());
+        assert!(
+            changed
+                .iter()
+                .all(|event| *event == format!("PrimaryChanged {promoted}")),
+            "{changed:?}"
         );
 
         // The agent on its host rejoins it as a replica of the new primary, by itself.
@@ -630,6 +696,17 @@ async fn automatic_failover_rejoin_and_switch_back() {
         app.command("tenants:cluster:switchover")
             .await
             .assert_successful();
+        assert_eq!(
+            events_named("PrimarySwitchedOver"),
+            [format!("PrimarySwitchedOver {promoted} {n0}")]
+        );
+        assert!(
+            events_named("ReplicaHealthChanged")
+                .iter()
+                .any(|event| event.ends_with(" false")),
+            "a replica that lost its primary went out of rotation: {:?}",
+            EVENTS.lock().unwrap()
+        );
         tenancy.replicas().check().await;
         assert_eq!(tenancy.replicas().cluster().primary(), Some(n0.clone()));
         assert!(!servers.in_recovery(0));

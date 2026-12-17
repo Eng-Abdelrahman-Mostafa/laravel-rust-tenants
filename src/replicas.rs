@@ -669,6 +669,20 @@ impl ReplicaMonitor {
         });
         let outcome = judge(seen, self.cluster.primary_reachable(), is_primary);
         let status = transition(&self.settings, key, previous.as_ref(), outcome);
+        if let Some(previous) = &previous
+            && previous.up != status.up
+        {
+            crate::events::notify(crate::events::ReplicaHealthChanged {
+                replica: key.to_owned(),
+                healthy: status.up,
+                reason: if status.up {
+                    None
+                } else {
+                    status.error.clone()
+                },
+            })
+            .await;
+        }
         if previous.as_ref().map(|previous| previous.up) != Some(status.up) {
             if status.up {
                 tracing::info!(replica = key, "read replica is back in rotation");

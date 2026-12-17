@@ -126,3 +126,65 @@ pub async fn notify<E: Send + Sync + 'static>(event: E) {
         laravel::report(error);
     }
 }
+
+/// This process promoted a replica because the primary failed (`TENANCY_FAILOVER=auto`).
+///
+/// Fires once across all processes: only the process holding the promotion lock promotes. It is
+/// dispatched after the promotion finished and the lock was released, so a slow or failing
+/// listener never holds up a failover. Servers are `host:port`, never with credentials.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PrimaryPromoted {
+    /// The primary that failed, when one was known.
+    pub previous: Option<String>,
+    /// The promoted server.
+    pub primary: String,
+    /// Why, as the cluster status shows it.
+    pub reason: String,
+}
+
+/// This process moved the primary on purpose (`tenants:cluster:switchover`, or an automatic
+/// failback) without losing writes. Fires once, in the process that switched.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PrimarySwitchedOver {
+    /// The primary before.
+    pub previous: String,
+    /// The primary now.
+    pub primary: String,
+}
+
+/// This process fenced a primary that lost the election (made it read-only and ended its
+/// sessions). Fencing isn't under a lock, so two processes checking at the same moment can both
+/// report it; fencing twice is harmless.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ServerFenced {
+    /// The fenced server.
+    pub server: String,
+}
+
+/// This process noticed that the primary changed: its writes go to `primary` from now on. Fires
+/// in every process (each learns it on its own), so use [`PrimaryPromoted`] to alert once.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PrimaryChanged {
+    /// The primary this process wrote to before.
+    pub previous: String,
+    /// The primary it writes to now.
+    pub primary: String,
+}
+
+/// A read replica went out of rotation, or came back. Fires in the process that checked it; with
+/// shared health (Redis, or another shared central store) one process checks each replica per
+/// interval, so it fires once. Not fired for the first check after a process starts.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ReplicaHealthChanged {
+    /// The replica, `host:port`.
+    pub replica: String,
+    /// Whether it now serves reads.
+    pub healthy: bool,
+    /// Why it was taken out, when it was.
+    pub reason: Option<String>,
+}
