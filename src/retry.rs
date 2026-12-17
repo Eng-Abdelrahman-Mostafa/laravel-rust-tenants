@@ -16,6 +16,12 @@
 //!   idempotent (an upsert, a write with an idempotency key).
 //!
 //! Anything else (a constraint violation, a syntax error, your own errors) is returned at once.
+//!
+//! **What "safe" assumes.** The work is run again from the start, so a retry is only as safe as
+//! the work is repeatable. Make it one transaction (`connection.transaction(..)`), so a failure
+//! leaves nothing applied, or idempotent. Work that commits a first write and then fails on a
+//! second would, retried, run the first write again. Side effects outside the database (an email,
+//! a payment call) happen once per attempt.
 
 use std::time::Duration;
 
@@ -85,7 +91,9 @@ impl Retry {
         self.attempts
     }
 
-    pub(crate) fn should_retry(&self, error: &laravel::Error) -> bool {
+    /// Whether this policy retries `error` (see [`classify`]).
+    #[must_use]
+    pub fn retries(&self, error: &laravel::Error) -> bool {
         match classify(error) {
             Some(Transient::Safe) => true,
             Some(Transient::Ambiguous) => self.ambiguous,
@@ -226,8 +234,8 @@ mod tests {
         let reset = laravel::Error::from(DatabaseError::Io(std::io::Error::from(
             std::io::ErrorKind::ConnectionReset,
         )));
-        assert!(!Retry::new().should_retry(&reset));
-        assert!(Retry::new().retry_ambiguous(true).should_retry(&reset));
+        assert!(!Retry::new().retries(&reset));
+        assert!(Retry::new().retry_ambiguous(true).retries(&reset));
     }
 
     #[test]

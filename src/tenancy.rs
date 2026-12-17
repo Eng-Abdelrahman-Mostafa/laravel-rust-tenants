@@ -270,7 +270,7 @@ impl Tenancy {
             };
             match outcome {
                 Ok(value) => return Ok(value),
-                Err(error) if attempt < retry.max_attempts() && retry.should_retry(&error) => {
+                Err(error) if attempt < retry.max_attempts() && retry.retries(&error) => {
                     tracing::warn!(
                         tenant = %tenant.id,
                         attempt,

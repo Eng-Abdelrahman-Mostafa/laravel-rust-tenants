@@ -878,7 +878,34 @@ async fn work_interrupted_by_a_failover_is_retried_on_the_new_primary() {
         let acme_db = tenancy::bootstrap::database::database_name(&tenancy, &acme).unwrap();
         tenancy.run(acme.clone(), add_note("first")).await.unwrap();
         tenancy.replicas().check().await;
-        servers.kill(0);
+
+        // The primary dies between a transaction's write and its COMMIT: the work may or may not
+        // have committed, so the error must never read as safe to run again.
+        let commit_error = tenancy
+            .run(acme.clone(), async {
+                let connection = laravel::db::manager().default_connection().unwrap();
+                let mut transaction = connection.begin().await.unwrap();
+                transaction
+                    .query("INSERT INTO notes (body) VALUES ($1)")
+                    .bind("in flight".to_owned())
+                    .statement()
+                    .await
+                    .unwrap();
+                servers.kill(0);
+                transaction.commit().await.expect_err("the primary is gone")
+            })
+            .await
+            .unwrap();
+        let class = tenancy::retry::classify(&commit_error);
+        assert_ne!(
+            class,
+            Some(tenancy::retry::Transient::Safe),
+            "{commit_error:#}"
+        );
+        assert!(
+            !tenancy::retry::Retry::new().retries(&commit_error),
+            "{commit_error:#}"
+        );
 
         // Without retrying, the write fails: no primary answers and nothing waits for one.
         assert!(!matches!(
