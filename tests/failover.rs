@@ -636,6 +636,18 @@ async fn automatic_failover_rejoin_and_switch_back() {
             "the promotion is counted once, by whichever monitor (the app's own check loop \
              included) did it"
         );
+        // Whichever monitor promoted, its statuses show the new primary as one at once.
+        for monitor in [&tenancy, &first, &second] {
+            if monitor.metrics().failover.promotions == 1 {
+                let roles = monitor.replicas().cluster().statuses();
+                assert!(
+                    roles
+                        .iter()
+                        .any(|status| status.server == promoted && status.role == Role::Primary),
+                    "{roles:?}"
+                );
+            }
+        }
         let exposition = first.metrics().to_prometheus();
         assert!(
             exposition.contains(&format!(

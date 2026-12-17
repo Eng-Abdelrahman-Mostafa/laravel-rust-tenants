@@ -1595,6 +1595,19 @@ impl Cluster {
             probe(&config, self.replica_settings.check_timeout).await,
         )]);
         self.manage_sync(&fresh).await;
+        // The statuses are from the check before the promotion: show the new primary as one now
+        // (the next check refreshes the rest).
+        if let Some(Ok(seen)) = fresh.get(target)
+            && let Some(status) = self.lock_statuses().get_mut(target)
+        {
+            status.role = Role::Primary;
+            status.timeline = seen.timeline;
+            status.position = seen.position;
+            status.receiver = None;
+            status.read_only = seen.read_only;
+            status.sync_names = seen.sync_names.clone();
+            status.checked_at_ms = now_ms();
+        }
         self.apply();
         Ok(())
     }

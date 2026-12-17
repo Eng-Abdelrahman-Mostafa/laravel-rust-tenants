@@ -54,6 +54,11 @@ required-features = ["postgres"]
 name = "minimal"
 path = "examples/minimal/main.rs"
 
+[[example]]
+name = "failover"
+path = "examples/failover/main.rs"
+required-features = ["postgres", "redis"]
+
 # Has its own `main`: the binary is both the test driver and the application that `tenants:run`
 # and `queue:work` start as separate processes.
 [[test]]

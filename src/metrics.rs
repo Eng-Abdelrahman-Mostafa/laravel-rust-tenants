@@ -90,7 +90,7 @@ impl Snapshot {
         family(
             "tenancy_replica_up",
             "gauge",
-            "Whether the read replica serves reads (1) or is out of rotation (0).",
+            "Whether the server serves reads (1) or is out of rotation (0).",
             &self
                 .replicas
                 .iter()
