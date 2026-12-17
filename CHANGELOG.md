@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-17
+
+### Changed
+
+- Documentation only: the package logo on docs.rs and in the README, and the Support section
+  moved to the top of the README.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
