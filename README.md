@@ -4,6 +4,7 @@
 [![docs.rs](https://img.shields.io/docsrs/laravel-rust-tenants)](https://docs.rs/laravel-rust-tenants)
 [![CI](https://github.com/Eng-Abdelrahman-Mostafa/laravel-rust-tenants/actions/workflows/ci.yml/badge.svg)](https://github.com/Eng-Abdelrahman-Mostafa/laravel-rust-tenants/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Support on Gumroad](https://img.shields.io/badge/support-Gumroad-ff90e8.svg)](https://mostafawave675.gumroad.com/l/qamoga)
 
 Multi-tenancy for [Laravel Rust](https://github.com/laravel/rust-framework) applications: one codebase,
 many tenants, each with its own database (or schema, or row-level-security slice), cache namespace,
@@ -982,6 +983,13 @@ closest sound thing:
   work with `"*.example.com"`. A tenant's own custom domain must be in that list too, and the list
   is fixed at startup, so custom domains added at runtime need a redeploy or a restart with an
   updated list.
+
+## Support
+
+laravel-rust-tenants is free and MIT-licensed. If it saves you time, you can support its development:
+
+- [One-time contribution](https://mostafawave675.gumroad.com/l/qamoga) (pay what you want)
+- [Monthly sponsorship](https://mostafawave675.gumroad.com/l/orjwl) (Supporter $5, Backer $15, Sponsor $50)
 
 ## License
 
