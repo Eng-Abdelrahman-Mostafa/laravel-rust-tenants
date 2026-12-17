@@ -698,11 +698,13 @@ async fn failover_needs_postgres(backend: Backend, label: &str) {
     );
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_refuses_failover() {
     failover_needs_postgres(Backend::Sqlite, "fosq").await;
 }
 
+#[cfg(feature = "mysql")]
 #[tokio::test(flavor = "multi_thread")]
 async fn mysql_refuses_failover() {
     failover_needs_postgres(Backend::MySql, "fomy").await;

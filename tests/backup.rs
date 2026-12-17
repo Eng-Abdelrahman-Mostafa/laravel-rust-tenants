@@ -189,11 +189,13 @@ async fn postgres_database_round_trip() {
     database_round_trip(Backend::Postgres).await;
 }
 
+#[cfg(feature = "mysql")]
 #[tokio::test(flavor = "multi_thread")]
 async fn mysql_database_round_trip() {
     database_round_trip(Backend::MySql).await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_database_round_trip() {
     database_round_trip(Backend::Sqlite).await;

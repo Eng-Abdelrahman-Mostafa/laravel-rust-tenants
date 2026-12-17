@@ -104,11 +104,13 @@ async fn postgres_usage() {
     measured(Backend::Postgres).await;
 }
 
+#[cfg(feature = "mysql")]
 #[tokio::test(flavor = "multi_thread")]
 async fn mysql_usage() {
     measured(Backend::MySql).await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_usage() {
     measured(Backend::Sqlite).await;
