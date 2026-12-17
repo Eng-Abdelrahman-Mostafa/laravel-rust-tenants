@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Eng-Abdelrahman-Mostafa/laravel-rust-tenants/main/assets/logo.png" alt="laravel-rust-tenants logo" width="200">
+</p>
+
 # laravel-rust-tenants
 
 [![crates.io](https://img.shields.io/crates/v/laravel-rust-tenants.svg)](https://crates.io/crates/laravel-rust-tenants)
