@@ -42,11 +42,17 @@ crates.io.
 - [Isolation modes and bootstrappers](#isolation-modes-and-bootstrappers)
 - [Read replicas](#read-replicas)
 - [Primary failover](#primary-failover)
+- [Retrying interrupted work](#retrying-interrupted-work)
+- [Metrics](#metrics)
+- [Database hosts: tenancy-agent](#database-hosts-tenancy-agent)
 - [Identifying tenants](#identifying-tenants)
 - [Middleware](#middleware)
 - [Tenants, domains and data](#tenants-domains-and-data)
+- [Events](#events)
 - [Provisioning](#provisioning)
 - [Purging](#purging)
+- [Backup and restore](#backup-and-restore)
+- [Usage and quotas](#usage-and-quotas)
 - [Console commands](#console-commands)
 - [Scheduling](#scheduling)
 - [Queued jobs](#queued-jobs)
@@ -63,18 +69,22 @@ crates.io.
 
 | Area | What you get | Tested for real against |
 | --- | --- | --- |
-| Models | `Tenant` (bigint, string or UUID id, a type, custom columns, a JSON `data` column with an atomic merge API) and `Domain` (several per tenant, typed: frontend, backend, admin, custom). The central migrations ship with the crate. | Bigint ids on PostgreSQL, MySQL and SQLite. String and UUID ids and custom columns: unit tests only |
+| Models | `Tenant` (bigint, string or UUID id, a type, custom columns, a JSON `data` column with an atomic merge API) and `Domain` (several per tenant, typed: frontend, backend, admin, custom). The central migrations ship with the crate. | Bigint, string and UUID ids, and custom columns, provisioned and reloaded on PostgreSQL, MySQL and SQLite |
 | Context | A task-local current tenant. `run` and `central` are re-entrant and restore the outer context when they return, error, panic or are cancelled. A tenant becomes current only after every bootstrapper succeeds, and the finished bootstrappers are rolled back when a later one fails. | Nesting and restore on PostgreSQL, MySQL and SQLite; errors, panics and cancellation in-process |
 | Isolation | Database per tenant (LRU pool registry with a cap), schema per tenant (`search_path`), PostgreSQL row-level security (`set_config` per session or per transaction, plus a policy generator), or hybrid (each tenant shared or dedicated, with promotion from one to the other). | Database per tenant: PostgreSQL, MySQL, SQLite. Schema, RLS and hybrid: PostgreSQL (they are PostgreSQL-only), as a non-superuser role. Hybrid covers mixed placements, migrate, promote with a failure half-way and a resume, and purges in both placements |
 | Read replicas | Per-tenant or default replicas for every isolation mode, health checks with replication lag (PostgreSQL) and hysteresis, failover to the primary, a new pool per healthy set (in-flight queries finish on the old one), sticky reads, health shared and checks coordinated through Redis (or any shared central cache store), `tenants:replicas`. Admin paths always use the primary. | A real PostgreSQL primary and streaming replica (`pg_basebackup`): replica killed, restarted and rejoining after the rise count, replay paused past the lag limit, per-tenant overrides and URL entries; shared health between two monitors through Redis |
-| Primary failover | PostgreSQL. Finds the primary among the configured servers and sends writes there (tenant pools, provisioning, migrations, the central connection); optionally promotes the most up-to-date replica when the primary dies, refuses while a replica still streams from it (a partition) or would lose more than a set amount of WAL, promotes once across processes, re-points the other replicas, fences the old primary, rejoins it (`pg_rewind`, or a fresh copy) and switches back without losing writes. `tenants:cluster`, `tenants:cluster:switchover`, `tenants:cluster:rejoin`. Optional synchronous replication managed for zero loss, requests held through a failover, a host agent that rejoins and restarts servers by itself, and `tenants:cluster:setup` for the server settings and a least-privilege role. | A real primary and two streaming replicas: an outside promotion followed, a partition that must not promote, the primary killed and one replica promoted by two monitors through Redis, the other replica following it, the old primary fenced, rewound by its host agent, cloned and switched back to; a request held through the failover; synchronous commits switched on and off with the replica; the setup command and its role; a stopped replica restarted by its agent |
-| Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. | Database per tenant on PostgreSQL, MySQL and SQLite. Config overrides in-process and on a PostgreSQL queue worker. Storage on local disk and S3 (PostgreSQL). Log context: not asserted |
-| Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. | Domain and header over real HTTP (PostgreSQL). Subdomain, path, query, signed state, lookup, chains and caching: unit tests |
+| Primary failover | PostgreSQL (asking for it on MySQL or SQLite stops the app at boot). Finds the primary among the configured servers and sends writes there (tenant pools, provisioning, migrations, the central connection); optionally promotes the most up-to-date replica when the primary dies, refuses while a replica still streams from it (a partition) or would lose more than a set amount of WAL, promotes once across processes, re-points the other replicas, fences the old primary, rejoins it (`pg_rewind`, or a fresh copy) and switches back without losing writes. `tenants:cluster`, `tenants:cluster:switchover`, `tenants:cluster:rejoin`. Optional synchronous replication managed for zero loss, requests held through a failover, a host agent that rejoins and restarts servers by itself, and `tenants:cluster:setup` for the server settings and a least-privilege role. | A real primary and two streaming replicas: an outside promotion followed, a partition that must not promote, the primary killed and one replica promoted by two monitors through Redis, the other replica following it, the old primary fenced, rewound by its host agent, cloned and switched back to; a request held through the failover; synchronous commits switched on and off with the replica, and settled on a promoted replica; the setup command and its role; a stopped replica restarted by the standalone agent binary |
+| Retry | `Tenancy::run_with_retry` runs work again in a new tenant scope after a failover, telling errors that left nothing behind from a connection lost mid-work (maybe at `COMMIT`). | Writes while the primary is down, retried onto the promoted replica; the primary killed between a write and its `COMMIT` |
+| Metrics | `Tenancy::metrics()` and a Prometheus endpoint: pools, replica health and lag, each server's role, timeline and WAL position, and the failovers this process ran. | The endpoint over HTTP; roles, primary and counters through a real promotion |
+| Bootstrappers | Database, schema, RLS, config overrides, log context and storage, or your own with the `Bootstrapper` trait. They bootstrap in order and revert in reverse. | Database per tenant on PostgreSQL, MySQL and SQLite. Config overrides in-process and on a PostgreSQL queue worker. Storage on local disk and S3 (PostgreSQL). The log context set and restored (PostgreSQL) |
+| Resolvers | Domain, subdomain, path, header (`X-Tenant-Id`), query, signed OAuth `state`, lookup table (webhooks), chains, and a cache with invalidation. | Every resolver over real HTTP (PostgreSQL): domain, subdomain, path, header, query, signed state (and a tampered one), lookup and chains. Caching: unit tests |
 | Middleware | `InitializeTenancy` (JSON 404 by default, maintenance on every tenant route, universal routes), `PreventAccessFromCentralDomains`, `CentralOnly`. | Real Axum requests for central, tenant and unknown hosts (PostgreSQL) |
-| Events | `TenantCreating/Created/Updated/Deleting/Deleted`, `DomainCreated/Updated/Deleted`, `TenancyInitialized/Bootstrapped/Ended`, `TenantProvisioned/ProvisioningFailed`. | Not asserted by a test yet |
+| Events | `TenantCreating/Created/Updated/Deleting/Deleted`, `DomainCreated/Updated/Deleted`, `TenancyInitialized/Bootstrapped/Ended`, `TenantProvisioned/ProvisioningFailed`; failover: `PrimaryPromoted`, `PrimarySwitchedOver`, `ServerFenced`, `PrimaryChanged`, `ReplicaHealthChanged`. A `TenantCreating` listener can veto. | Lifecycle events fire once, in order, and a veto leaves nothing behind (PostgreSQL); failover events through a real promotion, fence and switchover |
 | Provisioning | One pipeline (row → database/schema → migrate → seed → hooks) with compensation in reverse on failure. `CREATE DATABASE` runs outside any transaction. A queued `ProvisionTenant` job runs it asynchronously. | Pipeline and compensation on PostgreSQL, MySQL and SQLite. The queued `ProvisionTenant` job on PostgreSQL |
 | Purge | A preview, a typed confirmation, guards against shared buckets, and an ordered, idempotent teardown. | PostgreSQL, MySQL, SQLite; S3 purge against MinIO |
-| CLI | `tenants:list`, `tenants:migrate`, `tenants:rollback`, `tenants:seed`, `tenants:run`, `tenants:maintenance`, `tenants:purge`. They share selection flags, isolate failures, run with bounded concurrency, print a summary and exit non-zero when any tenant fails. | Every command on PostgreSQL, MySQL and SQLite; `tenants:run` as real child processes (PostgreSQL) |
+| Backup and restore | One tenant to a dump plus a manifest (`pg_dump`, `mysqldump`, SQLite `VACUUM INTO`); restore refuses live data unless told to replace it, and never drops the tenant's data before the backup has loaded. Passwords and TLS settings reach the tools without the command line. | Database per tenant on PostgreSQL, MySQL and SQLite; schema per tenant; a dedicated hybrid tenant through forced row security; a corrupt backup that must leave the tenant as it was |
+| Usage and quotas | A tenant's database or schema size and its files, against a quota kept in its data; `tenants:usage --fail-over-quota` for a scheduled check. | PostgreSQL, MySQL, SQLite; schemas; local files |
+| CLI | `tenants:list`, `tenants:migrate`, `tenants:rollback`, `tenants:seed`, `tenants:run`, `tenants:maintenance`, `tenants:purge`, `tenants:backup`, `tenants:restore`, `tenants:usage`. They share selection flags, isolate failures, run with bounded concurrency, print a summary and exit non-zero when any tenant fails. | Every command on PostgreSQL, MySQL and SQLite; `tenants:run` as real child processes (PostgreSQL) |
 | Scheduling | Per-tenant scheduled commands with a type filter, the tenant's own timezone and per-tenant overlap locks. | `schedule:run`, `--tenant-time` with an injected clock and `--without-overlapping` across real processes (PostgreSQL, database cache) |
 | Queue | `InTenant` job middleware restores the tenant (its database, cache, files and config) on the worker. Also tenant-scoped unique and overlap keys. | A real `queue:work` process: database driver on PostgreSQL, and Redis |
 | Cache | A `tenant` store namespaced per tenant with versioned flushes (never a global flush), plus an explicit central store. | Isolation, flushes and locks on the memory store; cross-process locks on the database store |
@@ -107,7 +117,7 @@ or, in `Cargo.toml`, with the features you need:
 
 ```toml
 [dependencies]
-laravel-rust-tenants = { version = "0.3", features = ["postgres"] }
+laravel-rust-tenants = { version = "0.4", features = ["postgres"] }
 ```
 
 The crate needs `laravel-rust` 0.3 and Rust 1.99 or later.
@@ -365,7 +375,15 @@ replicas.
 ## Primary failover
 
 PostgreSQL only. List the servers once, and choose how much the package does when the primary
-changes:
+changes. [`examples/failover`](examples/failover/main.rs) runs all of it on your machine: a
+primary and two replicas, a tenant API that keeps taking writes while the primary is killed, and
+the metrics endpoint.
+
+On MySQL or MariaDB, leave `TENANCY_FAILOVER` off (the application refuses to start with it on)
+and give the package one stable endpoint that your failover tooling moves: a managed service's
+writer endpoint, ProxySQL, MySQL Router or a virtual IP. Read replicas, health checks, lag-based
+rotation and [retrying interrupted work](#retrying-interrupted-work) work on MySQL as they do on
+PostgreSQL.
 
 ```sh
 DATABASE_URL=postgres://app:secret@db-1/app     # the preferred primary (or TENANCY_PRIMARY_HOST)
@@ -415,7 +433,8 @@ TENANCY_CLUSTER_PASSWORD=...
   `TENANCY_FAILOVER_RECHECK_INTERVAL` (1 s), so a failover takes about `TENANCY_FAILOVER_AFTER` ×
   1 s. A tenant scope that starts meanwhile waits up to `TENANCY_FAILOVER_WAIT` (10 s) for the
   new primary instead of failing, so requests are slower for a few seconds but succeed.
-  Transactions already running on the dead primary still fail; retry them.
+  Transactions already running on the dead primary still fail; [retry
+  them](#retrying-interrupted-work).
 - `tenants:cluster [--strict]` shows each server's role, timeline, WAL position and replication
   state, and the last change.
 
@@ -444,8 +463,9 @@ TENANCY_REPLICA_MAX_LAG=10            # stop reading from a replica 10 s behind
    every server's `pg_hba.conf` for the failover role, since any server can become the primary).
 2. Once, as a superuser: `tenants:cluster:setup --create-role failover --role-password ...`.
    Restart what it lists (replicas any time; the primary through a switchover).
-3. On each database host, run as the `postgres` user under your service manager:
-   `tenants:cluster:agent --server db-1:5432 --data-dir /var/lib/postgresql/17/main`.
+3. On each database host, run the agent as the `postgres` user under your service manager:
+   `tenancy-agent tenants:cluster:agent --server db-1:5432 --data-dir /var/lib/postgresql/17/main`
+   (see [Database hosts](#database-hosts-tenancy-agent)).
 4. Watch `tenants:cluster --strict` in your monitoring: it exits non-zero when a server is down,
    fenced or not replicating.
 
@@ -468,6 +488,83 @@ What the database side needs:
 
 `auto` without a shared store refuses to promote (two processes could promote two different
 replicas); `follow` works without one.
+
+## Retrying interrupted work
+
+A failover fails what was running on the old primary. `run_with_retry` runs the work again, in a
+new tenant scope (so it gets the new primary's pool), when the error says that is safe:
+
+```rust
+use tenancy::retry::Retry;
+
+tenancy
+    .run_with_retry(tenant, Retry::new(), || async {
+        tenancy::db::connection()?
+            .transaction(async |tx| {
+                tx.query("INSERT INTO orders (sku) VALUES ($1)").bind(sku.clone()).statement().await?;
+                Ok(())
+            })
+            .await
+    })
+    .await?;
+```
+
+- **Retried:** nothing reached the server or the server undid it: connection refused, pool
+  closed or timed out, a read-only rejection from a fenced primary, a server still starting, a
+  deadlock or serialization failure.
+- **Retried only with `Retry::retry_ambiguous(true)`:** the connection was lost mid-work. If that
+  was during `COMMIT`, the work may have committed, so only do this for idempotent work (an
+  upsert, a write keyed by an idempotency key).
+- **Never retried:** everything else (constraint violations, your own errors).
+
+Work is re-run from the start, so make it one transaction or idempotent, and keep side effects
+outside the database (emails, payment calls) out of it. Defaults: 5 attempts, 200 ms doubling to
+2 s; `attempts` and `backoff` change them. `tenancy::retry::classify` exposes the classification.
+
+## Metrics
+
+`Tenancy::metrics()` is a snapshot of this process; `tenancy::metrics::prometheus` serves it in
+the Prometheus text format:
+
+```rust
+route.middleware(CentralOnly::new()).group(|route| {
+    route.get("/metrics", tenancy::metrics::prometheus); // behind your monitoring's network
+});
+```
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `tenancy_pools_open`, `tenancy_pools_max` | | Tenant pools open now, and the cap. |
+| `tenancy_pool_evictions_total` | | Idle pools closed to make room. |
+| `tenancy_replica_up` | `replica` | 1 when the server serves reads. |
+| `tenancy_replica_lag_seconds` | `replica` | Lag at the last passing check. |
+| `tenancy_replica_check_failures` | `replica` | Failed checks in a row. |
+| `tenancy_cluster_role` | `server`, `role` | 1 for each server's role: `primary`, `replica`, `fenced`, `down`. |
+| `tenancy_cluster_primary` | `server` | 1 for the server writes go to. |
+| `tenancy_cluster_wal_bytes`, `tenancy_cluster_timeline` | `server` | WAL position and timeline. |
+| `tenancy_cluster_check_failures` | `server` | Failed checks in a row. |
+| `tenancy_failover_auto` | | 1 when this process promotes by itself. |
+| `tenancy_failover_promotions_total`, `_switchovers_total`, `_fences_total` | | What this process did. |
+
+Labels are `host:port`, never credentials or tenant ids, so the series count doesn't grow with
+tenants. Every process reports its own view: scrape them all and alert on, say,
+`max(tenancy_cluster_role{role="down"}) > 0` or `sum(tenancy_cluster_primary) != 1`.
+
+## Database hosts: tenancy-agent
+
+The agent has to run where the data directory is, and the application usually isn't deployed
+there. `tenancy-agent` is the package's commands as a binary of their own, configured only by the
+environment (the same `DATABASE_URL`, `TENANCY_READ_HOSTS`, `TENANCY_FAILOVER`, `TENANCY_CLUSTER_*`
+and Redis settings as the application, or a `.env` in its working directory):
+
+```sh
+cargo install laravel-rust-tenants --bin tenancy-agent
+tenancy-agent tenants:cluster:agent --server db-1:5432 --data-dir /var/lib/postgresql/17/main
+tenancy-agent tenants:cluster --strict
+```
+
+It has none of your tenant migrations, routes or bootstrappers, so run those commands from the
+application.
 
 ## Identifying tenants
 
@@ -513,6 +610,34 @@ store.set_lookup("stripe", "acct_123", &id).await?;
 
 Domains are normalized to lowercase with the port removed. A domain that is central or already
 taken is refused.
+
+## Events
+
+Listen with the framework's dispatcher:
+
+```rust
+use laravel::event::Event;
+use tenancy::events::{PrimaryPromoted, TenantCreated};
+
+Application::configure().with_events(|events, _| {
+    events
+        .listen(async |event: Event<TenantCreated>| { /* welcome mail, billing... */ })
+        .listen(async |event: Event<PrimaryPromoted>| { /* page someone */ });
+})
+```
+
+| Event | When |
+| --- | --- |
+| `TenantCreating` | Before the row is written. A listener that fails vetoes the creation. |
+| `TenantCreated`, `TenantUpdated`, `TenantDeleting`, `TenantDeleted` | Around the tenant's row. |
+| `DomainCreated`, `DomainUpdated`, `DomainDeleted` | Around a domain's row. |
+| `TenantProvisioned`, `TenantProvisioningFailed` | After the whole pipeline, or after its compensation. |
+| `TenancyInitialized`, `TenancyBootstrapped`, `TenancyEnded` | Around every tenant scope. |
+| `PrimaryPromoted`, `PrimarySwitchedOver`, `ServerFenced` | Once, by the process that did it. |
+| `PrimaryChanged` | In every process, when the primary it writes to changes. |
+| `ReplicaHealthChanged` | In every process, when a server enters or leaves read rotation. |
+
+Events need an application context: code outside one (a bare test) runs without them.
 
 ## Provisioning
 
@@ -560,6 +685,55 @@ tenancy::purge::purge(&tenancy, &plan, typed_by_operator).await?;
 
   Every step is idempotent, so you can re-run a purge that failed half-way.
 
+## Backup and restore
+
+```rust
+use tenancy::backup::{self, Tools};
+
+let manifest = backup::backup(&tenancy, &tenant, Path::new("/backups"), &Tools::new()).await?;
+backup::restore(&tenancy, &tenant, &Path::new("/backups").join(&manifest.file), false, &Tools::new()).await?;
+```
+
+or `tenants:backup --all --dir /backups` and `tenants:restore --tenant 7 --file … [--replace]`.
+
+| Isolation | Backup | Restore |
+| --- | --- | --- |
+| Database per tenant | `pg_dump -Fc`, `mysqldump --single-transaction`, or SQLite `VACUUM INTO` | `pg_restore`, `mysql`, or the file put back |
+| Schema per tenant | `pg_dump --schema` | `pg_restore` (into the same tenant only: the dump names its schema) |
+| Hybrid, dedicated tenant | `pg_dump` as the tenant, through its forced row security | `pg_restore` |
+| RLS, hybrid shared tenant | refused: its rows share tables with other tenants | |
+
+- Each backup is a data file plus a `.json` manifest, both readable by their owner only.
+- A restore refuses a tenant that already has tables unless you pass `replace`. Replacing never
+  drops the tenant's data first: PostgreSQL loads into a side database and renames it into place,
+  a schema is renamed aside until its replacement has loaded, MySQL loads into a side database
+  first (proving the file and the tools) and only then reloads the tenant's own, and SQLite is
+  staged and renamed. A corrupt file or a failing tool leaves the tenant as it was.
+- Passwords reach the tools through `PGPASSWORD` or a private options file, never the command
+  line; TLS mode, root and client certificates and Unix sockets are passed on, so the tools verify
+  the server as the application does.
+- The tools must be at least as new as the server; `Tools::new().bindir(..)` (or `--bindir`)
+  points at them. Put the tenant in maintenance while it is restored.
+
+## Usage and quotas
+
+```rust
+use tenancy::usage::{self, Quota};
+
+let usage = usage::measure(&tenancy, &tenant, true).await?; // true: count files too
+Quota::unlimited().database_bytes(5 << 30).apply_to(&mut tenant); // kept in the tenant's data
+tenancy.store().save(&tenant).await?;
+for over in Quota::of(&tenant).check(&usage) {
+    println!("{} uses {} of {}", over.resource, over.used, over.limit);
+}
+```
+
+Database size is `pg_database_size`, MySQL's table and index sizes (cached statistics), the SQLite
+file with its WAL, or the total of a tenant schema's relations. Tenants that share tables report
+none. Files are a walk of the tenant's directory, or a listing of its bucket or prefix with one
+size lookup per object. The package doesn't enforce quotas: check them where you accept uploads or
+writes, or run `tenants:usage --all --fail-over-quota` on a schedule.
+
 ## Console commands
 
 | Command | Does |
@@ -571,6 +745,9 @@ tenancy::purge::purge(&tenancy, &plan, typed_by_operator).await?;
 | `tenants:run <command> [args..]` | Runs any command once per tenant, in a child process with `TENANCY_TENANT` set. |
 | `tenants:maintenance on\|off [--message] [--retry-after] [--secret]` | Turns maintenance mode on or off. |
 | `tenants:purge --tenant=ID [--dry-run] [--confirm=ID]` | Shows the plan, asks for confirmation, then purges. |
+| `tenants:backup --dir DIR [--bindir DIR]` | Backs up the selected tenants. See [Backup and restore](#backup-and-restore). |
+| `tenants:restore --tenant=ID --file FILE [--replace] [--bindir DIR]` | Restores one tenant from a backup. |
+| `tenants:usage [--files] [--fail-over-quota]` | Database and file usage of the selected tenants, against their quotas. |
 | `tenants:promote --tenant=ID [--settle=SECONDS]` | `hybrid` only: moves a shared tenant into its own database. Run it again to resume. |
 | `tenants:replicas [--cached] [--strict]` | Checks the read replicas and lists their health. See [Read replicas](#read-replicas). |
 | `tenants:cluster [--strict]` | Checks every server and shows the primary, each server's role and the last failover. `--strict` exits 1 when there is no primary, a server is down or fenced, or a replica isn't streaming. See [Primary failover](#primary-failover). |
