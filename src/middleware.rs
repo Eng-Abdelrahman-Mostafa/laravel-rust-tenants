@@ -16,6 +16,7 @@ type Responder = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
 /// What to answer when no tenant matches.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub enum OnFail {
     /// `404` with `{"message": "Tenant not found."}`. The response never says which resolver ran or
     /// which database or id was looked up.

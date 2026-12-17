@@ -67,6 +67,7 @@ pub enum TenancyError {
 
 /// Which compensations ran (and which failed) after a failed provisioning step.
 #[derive(Debug, Default, Clone)]
+#[non_exhaustive]
 pub struct CompensationReport {
     /// Steps whose compensation succeeded, in the order they ran.
     pub compensated: Vec<String>,

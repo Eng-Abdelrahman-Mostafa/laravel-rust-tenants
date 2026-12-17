@@ -661,3 +661,51 @@ suite!(postgres, Backend::Postgres, "pg");
 suite!(mysql, Backend::MySql, "my");
 #[cfg(feature = "sqlite")]
 suite!(sqlite, Backend::Sqlite, "sq");
+
+/// Failover is PostgreSQL-only: asking for it on MySQL or SQLite stops the application at boot
+/// instead of leaving it unprotected while it believes otherwise.
+async fn failover_needs_postgres(backend: Backend, label: &str) {
+    if !backend.available() {
+        return;
+    }
+    let app = common::configure_on(backend, label, common::default_tenancy)
+        .with_envs([("TENANCY_FAILOVER", "auto".to_owned())])
+        .create();
+    // The framework panics when a provider fails to boot; the message is what an operator sees.
+    use futures::FutureExt as _;
+    let booted = std::panic::AssertUnwindSafe(
+        app.scope(async || Tenancy::current_instance().await.map(|_| ())),
+    )
+    .catch_unwind()
+    .await;
+    let message = match booted {
+        Err(panic) => panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+            .unwrap_or_default(),
+        Ok(outcome) => match outcome {
+            Err(error) => error.to_string(),
+            Ok(()) => panic!(
+                "the application started with failover on {}",
+                backend.name()
+            ),
+        },
+    };
+    assert!(
+        message.contains("TENANCY_FAILOVER=auto needs PostgreSQL"),
+        "{message}"
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_refuses_failover() {
+    failover_needs_postgres(Backend::Sqlite, "fosq").await;
+}
+
+#[cfg(feature = "mysql")]
+#[tokio::test(flavor = "multi_thread")]
+async fn mysql_refuses_failover() {
+    failover_needs_postgres(Backend::MySql, "fomy").await;
+}

@@ -1,6 +1,6 @@
 [package]
 name = "laravel-rust-tenants"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Multi-tenancy for Laravel Rust: tenant identification, scoped bootstrappers, database/schema/RLS/hybrid isolation, read replicas, automatic PostgreSQL primary failover, provisioning, promotion and tenant-aware CLI."
@@ -44,9 +44,20 @@ url = "2"
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
 
+# The package's commands as a binary of their own, for database hosts (`tenants:cluster:agent`).
+[[bin]]
+name = "tenancy-agent"
+path = "src/bin/tenancy-agent.rs"
+required-features = ["postgres"]
+
 [[example]]
 name = "minimal"
 path = "examples/minimal/main.rs"
+
+[[example]]
+name = "failover"
+path = "examples/failover/main.rs"
+required-features = ["postgres", "redis"]
 
 # Has its own `main`: the binary is both the test driver and the application that `tenants:run`
 # and `queue:work` start as separate processes.

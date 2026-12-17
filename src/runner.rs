@@ -16,6 +16,7 @@ use crate::tenancy::Tenancy;
 
 /// How one tenant's task ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Status {
     /// It succeeded, with a short message.
     Succeeded(String),
@@ -27,6 +28,7 @@ pub enum Status {
 
 /// One tenant's result.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Outcome {
     /// The tenant.
     pub tenant_id: TenantId,
@@ -38,6 +40,7 @@ pub struct Outcome {
 
 /// The results of a run, in completion order.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct Summary {
     /// Every tenant's outcome.
     pub outcomes: Vec<Outcome>,

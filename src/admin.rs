@@ -136,9 +136,12 @@ impl DatabaseAdmin {
                 for suffix in ["", "-wal", "-shm", "-journal"] {
                     let mut file = path.clone().into_os_string();
                     file.push(suffix);
-                    let file = std::path::PathBuf::from(file);
-                    if file.exists() {
-                        std::fs::remove_file(file).map_err(laravel::Error::from)?;
+                    // A pool closing meanwhile can checkpoint and delete the companions itself.
+                    match std::fs::remove_file(std::path::PathBuf::from(file)) {
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(laravel::Error::from(error));
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())
@@ -155,6 +158,28 @@ impl DatabaseAdmin {
                 Ok(())
             }
         }
+    }
+
+    /// Rename a PostgreSQL database (`ALTER DATABASE .. RENAME TO ..`). Nothing may be connected
+    /// to it.
+    ///
+    /// # Errors
+    ///
+    /// Fails for other dialects, invalid names, or when the rename fails.
+    pub async fn rename_database(&self, from: &str, to: &str) -> Result<()> {
+        if self.dialect()? != Dialect::Postgres {
+            return Err(
+                TenancyError::Unsupported("renaming a database outside PostgreSQL".into()).into(),
+            );
+        }
+        let connection = self.admin_connection()?;
+        let sql = format!(
+            "ALTER DATABASE {} RENAME TO {}",
+            quote_identifier(Driver::Postgres, from)?,
+            quote_identifier(Driver::Postgres, to)?
+        );
+        connection.query(trusted(sql)).unprepared().await?;
+        Ok(())
     }
 
     /// Databases whose names start with `prefix`.

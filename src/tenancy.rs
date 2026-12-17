@@ -243,6 +243,67 @@ impl Tenancy {
         &self.inner.registry
     }
 
+    /// [`run`](Self::run) `work` in `tenant`'s scope, and run it again in a **new** scope when it
+    /// fails with an error a failover or a transient condition caused (see
+    /// [`tenancy::retry`](crate::retry)). `work` is called once per attempt; before each retry the
+    /// cluster is checked, so the next attempt uses the new primary.
+    ///
+    /// # Errors
+    ///
+    /// The last attempt's error, or the first error that isn't worth retrying.
+    pub async fn run_with_retry<T, F, Fut>(
+        &self,
+        tenant: impl Into<Arc<Tenant>>,
+        retry: crate::retry::Retry,
+        mut work: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let tenant = tenant.into();
+        let mut attempt = 1;
+        loop {
+            let outcome = match self.run(Arc::clone(&tenant), work()).await {
+                Ok(result) => result,
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Ok(value) => return Ok(value),
+                Err(error) if attempt < retry.max_attempts() && retry.retries(&error) => {
+                    tracing::warn!(
+                        tenant = %tenant.id,
+                        attempt,
+                        %error,
+                        "tenant work failed with a transient database error; retrying"
+                    );
+                    tokio::time::sleep(retry.delay(attempt)).await;
+                    self.replicas().refresh().await;
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// A snapshot of this process's pools, replica health and cluster state, for dashboards and
+    /// alerts. See [`tenancy::metrics`](crate::metrics).
+    #[must_use]
+    pub fn metrics(&self) -> crate::metrics::Snapshot {
+        let registry = self.registry();
+        let cluster = self.replicas().cluster();
+        crate::metrics::Snapshot {
+            pools_open: registry.open(),
+            pools_max: self.config().database.max_open_pools,
+            pool_evictions: registry.evictions(),
+            replicas: self.replicas().statuses(),
+            cluster: cluster.statuses(),
+            primary: cluster.primary(),
+            failover_mode: cluster.settings().mode,
+            failover: cluster.counters(),
+        }
+    }
+
     /// Read-replica health and routing. See [`tenancy::replicas`](crate::replicas).
     #[must_use]
     pub fn replicas(&self) -> &Arc<crate::replicas::ReplicaMonitor> {

@@ -6,6 +6,60 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- Failover events: `PrimaryPromoted`, `PrimarySwitchedOver` and `ServerFenced` (once, by the
+  process that acted), `PrimaryChanged` and `ReplicaHealthChanged` (in every process).
+- Metrics: `Tenancy::metrics()` and `tenancy::metrics::prometheus`, a Prometheus endpoint with
+  pools, replica health and lag, each server's role, timeline and WAL position, and this
+  process's promotions, switchovers and fences. Servers are labelled `host:port` only.
+- `Tenancy::run_with_retry` and `tenancy::retry`: work interrupted by a failover runs again in a
+  new tenant scope when the error left nothing behind; a connection lost mid-work (maybe at
+  `COMMIT`) is retried only for work marked idempotent.
+- `tenancy::backup` and `tenants:backup` / `tenants:restore`: one tenant to a dump plus a manifest
+  (`pg_dump`, `mysqldump`, SQLite `VACUUM INTO`), for database-per-tenant, schema-per-tenant and
+  dedicated hybrid tenants. Restore refuses live data unless told to replace it, and replacing
+  never drops the tenant's data before the backup has loaded. Passwords and TLS settings reach the
+  tools without the command line.
+- `tenancy::usage` and `tenants:usage`: a tenant's database or schema size and its files, against
+  a `Quota` kept in its data (`--fail-over-quota` for scheduled checks).
+- `tenancy-agent`: the package's commands as a standalone binary for database hosts
+  (`cargo install laravel-rust-tenants --bin tenancy-agent --features redis`).
+- `DatabaseAdmin::rename_database` (PostgreSQL).
+- `examples/failover`: a tenant API on a local primary and two replicas that keeps taking writes
+  while the primary is killed.
+
+### Changed
+
+- **Breaking:** public settings, statuses, reports, roles and events are `#[non_exhaustive]`.
+  Build settings from `TenancyConfig::from_env` or `Default` and change fields; match enums with
+  a wildcard arm. New fields and variants can then arrive in minor releases.
+- **Breaking:** `TENANCY_FAILOVER=follow|auto` on a MySQL or SQLite template stops the
+  application at boot; it used to log a warning and do nothing.
+
+### Fixed
+
+- A replica promoted while it carried `synchronous_standby_names` (rejoined or cloned from a
+  primary that had it) held every commit waiting for a replica that wasn't there, when no other
+  replica was left. Synchronous replication is now settled on the new primary right after the
+  promotion.
+- Right after a promotion, the cluster statuses showed the new primary as a replica until the
+  next check.
+- Dropping a SQLite tenant database failed when a closing pool removed the WAL first.
+
+### Tests
+
+- Lifecycle events fire once, in order, and a `TenantCreating` listener vetoes the creation;
+  failover events through a real promotion, fence and switchover.
+- Every resolver over real HTTP; string and UUID ids and custom columns on PostgreSQL, MySQL and
+  SQLite; the log context set and restored.
+- Writes retried onto the promoted replica; the primary killed between a write and its `COMMIT`.
+- Backups and restores on every backend, for schemas and dedicated hybrid tenants, and a corrupt
+  backup that must leave the tenant as it was; MySQL dumps on a GTID server.
+- The standalone agent binary restarting a stopped replica.
+
 ## [0.3.0] - 2026-12-14
 
 0.2.0 was never published to crates.io; its changes ship in this release.

@@ -15,6 +15,7 @@
 #![warn(missing_docs)]
 
 pub mod admin;
+pub mod backup;
 pub mod bootstrap;
 pub mod broadcast;
 pub mod cache;
@@ -28,6 +29,7 @@ pub mod events;
 pub mod hybrid;
 pub mod id;
 pub mod impersonation;
+pub mod metrics;
 pub mod middleware;
 pub mod migrate;
 pub mod migrations;
@@ -40,6 +42,7 @@ pub mod rate_limit;
 pub mod registry;
 pub mod replicas;
 pub mod resolver;
+pub mod retry;
 pub mod rls;
 pub mod runner;
 pub mod schedule;
@@ -50,6 +53,7 @@ pub mod store;
 pub mod sync;
 mod tenancy;
 pub mod testing;
+pub mod usage;
 
 pub use bootstrap::{Bootstrapper, Scope};
 pub use config::TenancyConfig;

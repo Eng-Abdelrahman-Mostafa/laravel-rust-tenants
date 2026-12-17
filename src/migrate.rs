@@ -135,6 +135,7 @@ impl TenantSchema {
 
 /// What a migration run did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MigrationReport {
     /// The migrations that ran (or were rolled back), in order.
     pub migrations: Vec<String>,

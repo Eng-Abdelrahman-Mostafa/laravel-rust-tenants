@@ -97,15 +97,18 @@ jobs:
         run: command -v pg_isready || (sudo apt-get update && sudo apt-get install -y postgresql-client)
       # The replica test runs its own primary and streaming replica (initdb + pg_basebackup) as
       # plain processes; the service container can't be base-backed up from the runner.
-      - name: Find the PostgreSQL server binaries
+      # The same major version as the service container: pg_dump (the backup tests) refuses a
+      # newer server, and the failover tests run their own servers from these binaries.
+      - name: Install the PostgreSQL 17 binaries
         run: |
-          dir="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1)"
-          if [ -z "$dir" ] || [ ! -x "$dir/initdb" ]; then
-            sudo apt-get update && sudo apt-get install -y postgresql
-            dir="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)"
-          fi
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17
+          dir=/usr/lib/postgresql/17/bin
           "$dir/initdb" --version
+          "$dir/pg_dump" --version
           echo "TENANCY_TEST_PG_BINDIR=$dir" >> "$GITHUB_ENV"
+      - name: MySQL client tools (the backup tests)
+        run: command -v mysqldump || (sudo apt-get update && sudo apt-get install -y mysql-client)
       - run: cargo test --all-features
       - name: Default features, no services (the optional suites skip)
         env:

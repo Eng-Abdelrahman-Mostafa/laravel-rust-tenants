@@ -34,6 +34,7 @@ use crate::tenancy::Tenancy;
 
 /// What a purge would delete.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PurgePlan {
     /// The tenant.
     pub tenant: Tenant,
@@ -144,6 +145,7 @@ fn count(files: Option<usize>) -> String {
 
 /// What a purge did.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct PurgeReport {
     /// The completed steps, in order.
     pub steps: Vec<String>,

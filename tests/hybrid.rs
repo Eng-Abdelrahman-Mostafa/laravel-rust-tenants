@@ -220,6 +220,35 @@ async fn hybrid_places_tenants_promotes_and_purges() {
         );
         initech_db.close().await;
 
+        // Backups: the dedicated tenant's database dumps and restores (as the application's
+        // role, through its forced row security); a shared tenant is refused.
+        let dir =
+            std::env::temp_dir().join(format!("lrt_hybrid_backup_{}", tenancy::testing::run_id()));
+        let mut tools = tenancy::backup::Tools::new();
+        if let Some(bindir) = common::env("TENANCY_TEST_PG_BINDIR") {
+            tools = tools.bindir(bindir);
+        }
+        let manifest = tenancy::backup::backup(&tenancy, &initech, &dir, &tools)
+            .await
+            .expect("the dedicated tenant is backed up");
+        tenancy
+            .run(initech.clone(), add_project("after the backup"))
+            .await
+            .unwrap()
+            .unwrap();
+        tenancy::backup::restore(&tenancy, &initech, &dir.join(&manifest.file), true, &tools)
+            .await
+            .expect("the dedicated tenant is restored");
+        assert_eq!(sees(&initech).await.0, ["initech"]);
+        let refused = tenancy::backup::backup(&tenancy, &acme, &dir, &tools).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("share tables")),
+            "{refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
         // The migrate command runs the shared database and then each dedicated tenant.
         app.command("tenants:migrate --all")
             .await

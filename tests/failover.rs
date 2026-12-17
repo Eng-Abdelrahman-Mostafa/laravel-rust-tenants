@@ -27,6 +27,52 @@ use tenancy::{Tenancy, TenancyConfig, TenancyServiceProvider, Tenant};
 
 const ADMIN: &str = "lrt_admin";
 
+/// Cluster events seen by the automatic failover test, as `Name detail`.
+static EVENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn events_named(prefix: &str) -> Vec<String> {
+    EVENTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
+fn push_event(line: String) {
+    EVENTS.lock().unwrap().push(line);
+}
+
+fn record_cluster_events(events: &mut laravel::event::Dispatcher) {
+    use laravel::event::Event;
+    use tenancy::events::{
+        PrimaryChanged, PrimaryPromoted, PrimarySwitchedOver, ReplicaHealthChanged, ServerFenced,
+    };
+    events
+        .listen(async |event: Event<PrimaryPromoted>| {
+            push_event(format!("PrimaryPromoted {}", event.primary));
+        })
+        .listen(async |event: Event<PrimarySwitchedOver>| {
+            push_event(format!(
+                "PrimarySwitchedOver {} {}",
+                event.previous, event.primary
+            ));
+        })
+        .listen(async |event: Event<ServerFenced>| {
+            push_event(format!("ServerFenced {}", event.server));
+        })
+        .listen(async |event: Event<PrimaryChanged>| {
+            push_event(format!("PrimaryChanged {}", event.primary));
+        })
+        .listen(async |event: Event<ReplicaHealthChanged>| {
+            push_event(format!(
+                "ReplicaHealthChanged {} {}",
+                event.replica, event.healthy
+            ));
+        });
+}
+
 /// A primary (`n0`) and replicas (`n1`, ...), stopped and deleted on drop.
 struct Servers {
     bindir: PathBuf,
@@ -258,6 +304,25 @@ fn start_servers(label: &str, replicas: usize) -> Option<Servers> {
 }
 
 fn app(servers: &Servers, label: &str, extra: Vec<(&'static str, String)>) -> ApplicationBuilder {
+    let envs = envs(servers, label, extra);
+    let label = label.to_owned();
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(envs)
+        .with_config(move |config, _| {
+            tenancy::testing::configure(config.section_mut::<TenancyConfig>(), &label);
+        })
+        .with_providers(|providers| {
+            providers.add(TenancyServiceProvider::new().bootstrappers(common::default_tenancy));
+        })
+}
+
+/// The environment of the test application: the cluster's servers plus `extra`.
+fn envs(
+    servers: &Servers,
+    label: &str,
+    extra: Vec<(&'static str, String)>,
+) -> Vec<(&'static str, String)> {
     let central = tenancy::testing::database_name(label);
     let read_hosts: Vec<String> = (1..servers.ports.len())
         .map(|node| servers.address(node))
@@ -275,16 +340,18 @@ fn app(servers: &Servers, label: &str, extra: Vec<(&'static str, String)>) -> Ap
         ("TENANCY_FAILOVER_TIMEOUT", "20".to_owned()),
     ];
     envs.extend(extra);
-    let label = label.to_owned();
-    Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_envs(envs)
-        .with_config(move |config, _| {
-            tenancy::testing::configure(config.section_mut::<TenancyConfig>(), &label);
-        })
-        .with_providers(|providers| {
-            providers.add(TenancyServiceProvider::new().bootstrappers(common::default_tenancy));
-        })
+    envs
+}
+
+/// Run the standalone `tenancy-agent` binary, as a database host would, with `envs` as its whole
+/// configuration and a working directory without a `.env`.
+fn agent_binary(servers: &Servers, envs: &[(&'static str, String)], args: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tenancy-agent"))
+        .args(args.split_whitespace())
+        .envs(envs.iter().map(|(key, value)| (*key, value.as_str())))
+        .current_dir(&servers.dir)
+        .output()
+        .expect("tenancy-agent runs")
 }
 
 async fn add_note(body: &str) {
@@ -487,19 +554,18 @@ async fn automatic_failover_rejoin_and_switch_back() {
         return;
     };
     let (n0, n1, n2) = (servers.address(0), servers.address(1), servers.address(2));
-    let app = app(
-        &servers,
-        "auto",
-        vec![
-            ("TENANCY_FAILOVER", "auto".to_owned()),
-            ("TENANCY_FAILOVER_AFTER", "2".to_owned()),
-            ("TENANCY_FAILOVER_WAIT", "30".to_owned()),
-            ("TENANCY_FAILOVER_RECHECK_INTERVAL", "0.2".to_owned()),
-            ("REDIS_URL", redis),
-            ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
-        ],
-    )
-    .create();
+    let extra = vec![
+        ("TENANCY_FAILOVER", "auto".to_owned()),
+        ("TENANCY_FAILOVER_AFTER", "2".to_owned()),
+        ("TENANCY_FAILOVER_WAIT", "30".to_owned()),
+        ("TENANCY_FAILOVER_RECHECK_INTERVAL", "0.2".to_owned()),
+        ("REDIS_URL", redis),
+        ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
+    ];
+    let host_envs = envs(&servers, "auto", extra.clone());
+    let app = app(&servers, "auto", extra)
+        .with_events(|events, _| record_cluster_events(events))
+        .create();
     common::with_central(&app, "auto", async |tenancy: Tenancy| {
         let provisioner = Provisioner::new(tenancy.clone());
         let acme = provisioner.provision(Tenant::new(0)).await.unwrap();
@@ -556,6 +622,50 @@ async fn automatic_failover_rejoin_and_switch_back() {
             .filter(|node| !servers.in_recovery(**node))
             .count();
         assert_eq!(out_of_recovery, 1, "exactly one replica was promoted");
+        assert_eq!(
+            events_named("PrimaryPromoted"),
+            [format!("PrimaryPromoted {promoted}")],
+            "two monitors, one promotion, one event"
+        );
+        assert_eq!(
+            [&tenancy, &first, &second]
+                .iter()
+                .map(|monitor| monitor.metrics().failover.promotions)
+                .sum::<u64>(),
+            1,
+            "the promotion is counted once, by whichever monitor (the app's own check loop \
+             included) did it"
+        );
+        // Whichever monitor promoted, its statuses show the new primary as one at once.
+        let promoter = [&tenancy, &first, &second]
+            .into_iter()
+            .filter(|monitor| monitor.metrics().failover.promotions == 1)
+            .count();
+        assert_eq!(promoter, 1, "exactly one monitor promoted");
+        for monitor in [&tenancy, &first, &second] {
+            if monitor.metrics().failover.promotions == 1 {
+                let roles = monitor.replicas().cluster().statuses();
+                assert!(
+                    roles
+                        .iter()
+                        .any(|status| status.server == promoted && status.role == Role::Primary),
+                    "{roles:?}"
+                );
+            }
+        }
+        let exposition = first.metrics().to_prometheus();
+        assert!(
+            exposition.contains(&format!(
+                "tenancy_cluster_primary{{server=\"{promoted}\"}} 1"
+            )),
+            "{exposition}"
+        );
+        assert!(
+            exposition.contains(&format!(
+                "tenancy_cluster_role{{server=\"{n0}\",role=\"down\"}} 1"
+            )),
+            "{exposition}"
+        );
         let (new, other) = if promoted == n1 { (1, 2) } else { (2, 1) };
         held.await
             .unwrap()
@@ -590,6 +700,20 @@ async fn automatic_failover_rejoin_and_switch_back() {
         assert_eq!(
             servers.psql(0, "postgres", "SHOW default_transaction_read_only"),
             "on"
+        );
+
+        assert!(
+            events_named("ServerFenced").contains(&format!("ServerFenced {n0}")),
+            "{:?}",
+            EVENTS.lock().unwrap()
+        );
+        let changed = events_named("PrimaryChanged");
+        assert!(!changed.is_empty());
+        assert!(
+            changed
+                .iter()
+                .all(|event| *event == format!("PrimaryChanged {promoted}")),
+            "{changed:?}"
         );
 
         // The agent on its host rejoins it as a replica of the new primary, by itself.
@@ -630,6 +754,17 @@ async fn automatic_failover_rejoin_and_switch_back() {
         app.command("tenants:cluster:switchover")
             .await
             .assert_successful();
+        assert_eq!(
+            events_named("PrimarySwitchedOver"),
+            [format!("PrimarySwitchedOver {promoted} {n0}")]
+        );
+        assert!(
+            events_named("ReplicaHealthChanged")
+                .iter()
+                .any(|event| event.ends_with(" false")),
+            "a replica that lost its primary went out of rotation: {:?}",
+            EVENTS.lock().unwrap()
+        );
         tenancy.replicas().check().await;
         assert_eq!(tenancy.replicas().cluster().primary(), Some(n0.clone()));
         assert!(!servers.in_recovery(0));
@@ -650,13 +785,16 @@ async fn automatic_failover_rejoin_and_switch_back() {
             },
         );
 
-        // A replica that stopped is started again by its agent.
+        // A replica that stopped is started again by its agent: here the standalone binary, with
+        // nothing but the environment, as on a database host without the application.
         servers.kill(other);
         tenancy.replicas().check().await;
-        app.command(&agent(other))
-            .await
-            .assert_successful()
-            .assert_output_contains("Started the replica");
+        let output = agent_binary(&servers, &host_envs, &agent(other));
+        assert!(
+            output.status.success() && text(&output).contains("Started the replica"),
+            "{}",
+            text(&output)
+        );
         servers.wait("the restarted replica streams", || servers.streaming(other));
         app.command("tenants:cluster")
             .await
@@ -665,4 +803,174 @@ async fn automatic_failover_rejoin_and_switch_back() {
             .assert_output_contains("switched over");
     })
     .await;
+}
+
+/// A replica that carries `synchronous_standby_names` (rejoined or cloned from a primary that had
+/// it) and is promoted with no other replica must not hold commits waiting for one.
+#[cfg(feature = "redis")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promoted_replica_does_not_wait_for_a_missing_replica() {
+    let Some(redis) = common::env("TENANCY_TEST_REDIS_URL") else {
+        common::skip("TENANCY_TEST_REDIS_URL isn't set (run scripts/test-services.sh up)");
+        return;
+    };
+    let Some(servers) = start_servers("s", 1) else {
+        return;
+    };
+    let n1 = servers.address(1);
+    let app = app(
+        &servers,
+        "sync",
+        vec![
+            ("TENANCY_FAILOVER", "auto".to_owned()),
+            ("TENANCY_FAILOVER_AFTER", "1".to_owned()),
+            ("REDIS_URL", redis),
+            ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
+        ],
+    )
+    .create();
+    common::with_central(&app, "sync", async |tenancy: Tenancy| {
+        let acme = Provisioner::new(tenancy.clone())
+            .provision(Tenant::new(0))
+            .await
+            .unwrap();
+        tenancy.run(acme.clone(), add_note("first")).await.unwrap();
+        // As a clone of a synchronous primary would have it.
+        servers.psql(
+            1,
+            "postgres",
+            "ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (*)'",
+        );
+        servers.psql(1, "postgres", "SELECT pg_reload_conf()");
+        tenancy.replicas().check().await;
+
+        servers.kill(0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while tenancy.replicas().cluster().primary().as_deref() != Some(n1.as_str()) {
+            assert!(Instant::now() < deadline, "nothing was promoted");
+            tenancy.replicas().check().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tenancy.run(acme.clone(), add_note("after")),
+        )
+        .await
+        .expect("the first write on the new primary didn't wait for a replica")
+        .unwrap();
+    })
+    .await;
+}
+
+/// With no waiting for a primary (`TENANCY_FAILOVER_WAIT=0`), work that starts while the primary
+/// is down fails; `run_with_retry` runs it again in a new scope until the promoted replica takes
+/// it.
+#[cfg(feature = "redis")]
+#[tokio::test(flavor = "multi_thread")]
+async fn work_interrupted_by_a_failover_is_retried_on_the_new_primary() {
+    let Some(redis) = common::env("TENANCY_TEST_REDIS_URL") else {
+        common::skip("TENANCY_TEST_REDIS_URL isn't set (run scripts/test-services.sh up)");
+        return;
+    };
+    let Some(servers) = start_servers("r", 1) else {
+        return;
+    };
+    let app = app(
+        &servers,
+        "retry",
+        vec![
+            ("TENANCY_FAILOVER", "auto".to_owned()),
+            ("TENANCY_FAILOVER_AFTER", "2".to_owned()),
+            ("TENANCY_FAILOVER_WAIT", "0".to_owned()),
+            ("REDIS_URL", redis),
+            ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
+        ],
+    )
+    .create();
+    common::with_central(&app, "retry", async |tenancy: Tenancy| {
+        let acme = Provisioner::new(tenancy.clone())
+            .provision(Tenant::new(0))
+            .await
+            .unwrap();
+        let acme_db = tenancy::bootstrap::database::database_name(&tenancy, &acme).unwrap();
+        tenancy.run(acme.clone(), add_note("first")).await.unwrap();
+        tenancy.replicas().check().await;
+
+        // The primary dies between a transaction's write and its COMMIT: the work may or may not
+        // have committed, so the error must never read as safe to run again.
+        let commit_error = tenancy
+            .run(acme.clone(), async {
+                let connection = laravel::db::manager().default_connection().unwrap();
+                let mut transaction = connection.begin().await.unwrap();
+                transaction
+                    .query("INSERT INTO notes (body) VALUES ($1)")
+                    .bind("in flight".to_owned())
+                    .statement()
+                    .await
+                    .unwrap();
+                servers.kill(0);
+                transaction.commit().await.expect_err("the primary is gone")
+            })
+            .await
+            .unwrap();
+        let class = tenancy::retry::classify(&commit_error);
+        assert_ne!(
+            class,
+            Some(tenancy::retry::Transient::Safe),
+            "{commit_error:#}"
+        );
+        assert!(
+            !tenancy::retry::Retry::new().retries(&commit_error),
+            "{commit_error:#}"
+        );
+
+        // Without retrying, the write fails: no primary answers and nothing waits for one.
+        assert!(!matches!(
+            tenancy.run(acme.clone(), try_add_note("lost")).await,
+            Ok(Ok(()))
+        ));
+
+        let mut attempts = 0;
+        tenancy
+            .run_with_retry(
+                acme.clone(),
+                tenancy::retry::Retry::new()
+                    .attempts(100)
+                    .backoff(Duration::from_millis(200), Duration::from_millis(200)),
+                || {
+                    attempts += 1;
+                    try_add_note("retried")
+                },
+            )
+            .await
+            .expect("retried until the promoted replica took the write");
+        assert!(attempts > 1, "the first attempts failed");
+        assert!(!servers.in_recovery(1), "n1 was promoted");
+        assert_eq!(
+            servers.psql(1, &acme_db, "SELECT body FROM notes ORDER BY id"),
+            "first\nretried"
+        );
+
+        // An error that isn't transient is returned at once.
+        let mut calls = 0;
+        let refused = tenancy
+            .run_with_retry(acme.clone(), tenancy::retry::Retry::new(), || {
+                calls += 1;
+                async { Err::<(), _>(laravel::Error::msg("not a database error")) }
+            })
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(calls, 1);
+    })
+    .await;
+}
+
+async fn try_add_note(body: &str) -> laravel::Result<()> {
+    laravel::db::manager()
+        .default_connection()?
+        .query("INSERT INTO notes (body) VALUES ($1)")
+        .bind(body.to_owned())
+        .statement()
+        .await
+        .map(|_| ())
 }

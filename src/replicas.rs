@@ -152,6 +152,7 @@ pub fn replicas_of(settings: &ReplicaSettings, tenant: &Tenant) -> Vec<Replica> 
 
 /// The last check of one replica server, as stored in the shared cache.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct ReplicaStatus {
     /// The server, as `host:port`.
     pub replica: String,
@@ -279,6 +280,7 @@ const LAG_SQL: &str = "SELECT (CASE \
 
 /// What a replica check saw besides the lag (PostgreSQL).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Recovery {
     /// In recovery.
     pub standby: bool,
@@ -401,6 +403,7 @@ impl std::fmt::Debug for ReplicaMonitor {
 
 /// The pool a tenant scope uses.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Route {
     /// The connection name: the family name, or a variant for one set of replicas.
     pub name: String,
@@ -441,6 +444,14 @@ impl ReplicaMonitor {
 
     fn lock_targets(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Target>> {
         self.targets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The last known health of every replica, sorted by server.
+    #[must_use]
+    pub fn statuses(&self) -> Vec<ReplicaStatus> {
+        let mut statuses: Vec<ReplicaStatus> = self.lock_statuses().values().cloned().collect();
+        statuses.sort_by(|a, b| a.replica.cmp(&b.replica));
+        statuses
     }
 
     fn lock_statuses(&self) -> std::sync::MutexGuard<'_, HashMap<String, ReplicaStatus>> {
@@ -669,6 +680,20 @@ impl ReplicaMonitor {
         });
         let outcome = judge(seen, self.cluster.primary_reachable(), is_primary);
         let status = transition(&self.settings, key, previous.as_ref(), outcome);
+        if let Some(previous) = &previous
+            && previous.up != status.up
+        {
+            crate::events::notify(crate::events::ReplicaHealthChanged {
+                replica: key.to_owned(),
+                healthy: status.up,
+                reason: if status.up {
+                    None
+                } else {
+                    status.error.clone()
+                },
+            })
+            .await;
+        }
         if previous.as_ref().map(|previous| previous.up) != Some(status.up) {
             if status.up {
                 tracing::info!(replica = key, "read replica is back in rotation");
