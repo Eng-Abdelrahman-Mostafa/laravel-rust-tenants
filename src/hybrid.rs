@@ -275,6 +275,7 @@ impl PromoteOptions {
 
 /// What [`promote`] did.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct PromoteReport {
     /// The steps, in order.
     pub steps: Vec<String>,

@@ -20,6 +20,7 @@ use crate::id::IdKind;
 /// What [`ConnectionRegistry`](crate::registry::ConnectionRegistry) does when every pool slot is
 /// taken by a tenant that is in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum OnRegistryFull {
     /// Open the pool anyway and log a warning; the registry shrinks back as leases end. Default.
     #[default]
@@ -32,6 +33,7 @@ pub enum OnRegistryFull {
 /// follow it, and [`TenancyBuilder::default_bootstrappers`](crate::TenancyBuilder::default_bootstrappers)
 /// picks the matching bootstrapper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Isolation {
     /// One database per tenant (`TENANCY_ISOLATION=database`). Default.
     #[default]
@@ -66,6 +68,7 @@ impl Isolation {
 /// Where a tenant's rows live under [`Isolation::Hybrid`], stored in its
 /// `data.tenancy_placement`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Placement {
     /// In the shared database, isolated by row-level security (`shared`). Default.
     #[default]
@@ -97,6 +100,7 @@ impl Placement {
 
 /// Database isolation settings.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DatabaseSettings {
     /// The isolation strategy.
     pub isolation: Isolation,
@@ -145,6 +149,7 @@ impl Default for DatabaseSettings {
 
 /// Cache isolation settings.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CacheSettings {
     /// The store the `tenancy` cache driver wraps (`TENANCY_CACHE_INNER_STORE`). `None` uses the
     /// `database` store.
@@ -168,6 +173,7 @@ impl Default for CacheSettings {
 
 /// Storage isolation settings.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct StorageSettings {
     /// Root of per-tenant local disks, relative to the application base path (default
     /// `storage/tenants`). Each tenant gets `<root>/<id>`.
@@ -195,6 +201,7 @@ impl Default for StorageSettings {
 
 /// Read replicas of tenant connections. See [`tenancy::replicas`](crate::replicas).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ReplicaSettings {
     /// Replicas every tenant connection reads from (`TENANCY_READ_HOSTS`, comma-separated, as
     /// `DB_READ_HOSTS`: `host`, `host:port`, or a URL). A tenant's `data.tenancy_read_hosts`
@@ -227,6 +234,7 @@ pub struct ReplicaSettings {
 
 /// What the package does when the primary changes or fails. PostgreSQL only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FailoverMode {
     /// Writes always go to the template connection's host (the default).
     Off,
@@ -241,6 +249,7 @@ pub enum FailoverMode {
 
 /// When the preferred primary is back as a caught-up replica after a failover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FailbackMode {
     /// Keep the promoted server as the primary; switch back with `tenants:db-switchover`.
     Manual,
@@ -251,6 +260,7 @@ pub enum FailbackMode {
 
 /// Synchronous replication, managed on the primary (`synchronous_standby_names`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SyncMode {
     /// Leave `synchronous_standby_names` alone (the default).
     Off,
@@ -265,6 +275,7 @@ pub enum SyncMode {
 
 /// Primary failover settings. PostgreSQL only.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct FailoverSettings {
     /// `TENANCY_FAILOVER`: `off` (default), `follow` or `auto`.
     pub mode: FailoverMode,
@@ -349,6 +360,7 @@ impl Default for ReplicaSettings {
 
 /// The package's configuration section.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenancyConfig {
     /// How tenant ids are stored (`TENANCY_ID_KIND`: `bigint`, `string`, `uuid`).
     pub id_kind: IdKind,

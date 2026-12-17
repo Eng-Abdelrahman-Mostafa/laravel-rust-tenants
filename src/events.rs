@@ -14,6 +14,7 @@ use crate::model::{Domain, Tenant};
 
 /// Before a tenant row is inserted. Returning an error from a listener aborts creation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenantCreating {
     /// The tenant about to be created (its id may still be unassigned for big-integer ids).
     pub tenant: Tenant,
@@ -21,6 +22,7 @@ pub struct TenantCreating {
 
 /// After a tenant row is inserted (before provisioning).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenantCreated {
     /// The created tenant.
     pub tenant: Tenant,
@@ -28,6 +30,7 @@ pub struct TenantCreated {
 
 /// After a tenant is saved.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenantUpdated {
     /// The saved tenant.
     pub tenant: Tenant,
@@ -35,6 +38,7 @@ pub struct TenantUpdated {
 
 /// Before a tenant is deleted or purged. Returning an error from a listener aborts it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenantDeleting {
     /// The tenant about to be deleted.
     pub tenant: Tenant,
@@ -42,6 +46,7 @@ pub struct TenantDeleting {
 
 /// After a tenant is deleted or purged.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenantDeleted {
     /// The deleted tenant's id.
     pub tenant_id: TenantId,
@@ -49,6 +54,7 @@ pub struct TenantDeleted {
 
 /// After a domain is attached.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DomainCreated {
     /// The new domain.
     pub domain: Domain,
@@ -56,6 +62,7 @@ pub struct DomainCreated {
 
 /// After a domain changes.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DomainUpdated {
     /// The domain after the change.
     pub domain: Domain,
@@ -65,6 +72,7 @@ pub struct DomainUpdated {
 
 /// After a domain is detached.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DomainDeleted {
     /// The removed domain.
     pub domain: Domain,
@@ -72,6 +80,7 @@ pub struct DomainDeleted {
 
 /// A tenant was identified and its bootstrappers are about to run.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenancyInitialized {
     /// The tenant.
     pub tenant_id: TenantId,
@@ -79,6 +88,7 @@ pub struct TenancyInitialized {
 
 /// Every bootstrapper succeeded and the tenant is now current.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenancyBootstrapped {
     /// The tenant.
     pub tenant_id: TenantId,
@@ -86,6 +96,7 @@ pub struct TenancyBootstrapped {
 
 /// The tenant scope ended and every bootstrapper was reverted.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenancyEnded {
     /// The tenant.
     pub tenant_id: TenantId,
@@ -93,6 +104,7 @@ pub struct TenancyEnded {
 
 /// Provisioning a tenant finished.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenantProvisioned {
     /// The tenant.
     pub tenant_id: TenantId,
@@ -100,6 +112,7 @@ pub struct TenantProvisioned {
 
 /// Provisioning a tenant failed; completed steps were compensated.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TenantProvisioningFailed {
     /// The tenant.
     pub tenant_id: TenantId,

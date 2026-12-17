@@ -42,6 +42,7 @@ async fn ids_and_columns(backend: Backend, kind: IdKind) {
         IdKind::String => "string",
         IdKind::Uuid => "uuid",
         IdKind::BigInt => "bigint",
+        other => unreachable!("an id kind this test doesn't know: {other:?}"),
     };
     // Short: the harness adds the run to every database name, and a UUID id is 36 characters of a
     // 63-character identifier limit.

@@ -55,6 +55,7 @@ use crate::tenancy::Tenancy;
 /// What a server is, as the last check saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Role {
     /// The elected primary: writes go here.
     Primary,
@@ -82,6 +83,7 @@ impl Role {
 
 /// The last check of one server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct MemberStatus {
     /// The server, as `host:port`.
     pub server: String,
@@ -114,6 +116,7 @@ pub struct MemberStatus {
 
 /// The elected primary, shared between processes through the central cache store.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Election {
     /// The primary, as `host:port`.
     pub primary: Option<String>,
@@ -133,6 +136,7 @@ pub struct Election {
 
 /// One probe's view of a server.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Observed {
     /// In recovery.
     pub standby: bool,
@@ -165,6 +169,7 @@ pub type Probe = Result<Observed, String>;
 
 /// What a check decided to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Action {
     /// Promote a replica (the primary has failed `after` checks).
     Promote,
@@ -174,6 +179,7 @@ pub enum Action {
 
 /// The outcome of [`decide`]: roles, primaries to fence and what to do next.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Decision {
     /// Each server's role.
     pub roles: BTreeMap<String, Role>,
@@ -713,6 +719,7 @@ fn truncate(text: &str) -> String {
 
 /// How [`Cluster::rejoin`] brings an old primary back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Rejoin {
     /// `pg_rewind`, falling back to a fresh copy when the WAL it needs is gone.
     Auto,
