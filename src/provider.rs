@@ -7,7 +7,7 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
 use crate::config::TenancyConfig;
-use crate::error::Result;
+use crate::error::{Result, TenancyError};
 use crate::id::TenantId;
 use crate::tenancy::{Tenancy, TenancyBuilder};
 
@@ -107,6 +107,7 @@ impl ServiceProvider for TenancyServiceProvider {
         let tenancy = app.resolve::<Tenancy>().await?;
         // Pin the central connection name now, before anything can change the default.
         let _ = tenancy.central_connection();
+        refuse_failover_without_postgres(&tenancy)?;
         start_cluster_checks(&tenancy);
         if let Ok(raw) = std::env::var(PROCESS_TENANT_ENV)
             && !raw.is_empty()
@@ -116,6 +117,47 @@ impl ServiceProvider for TenancyServiceProvider {
             tenancy.enter_process(tenant).await?;
         }
         Ok(())
+    }
+}
+
+/// Failover elects, promotes and fences PostgreSQL servers only. Asked for on another database,
+/// it would do nothing while the application believes it is protected, so refuse to start.
+fn refuse_failover_without_postgres(tenancy: &Tenancy) -> Result<()> {
+    let mode = tenancy.config().replicas.failover.mode;
+    if mode == crate::config::FailoverMode::Off {
+        return Ok(());
+    }
+    let name = tenancy
+        .config()
+        .database
+        .template_connection
+        .clone()
+        .unwrap_or_else(|| tenancy.central_connection());
+    let Some(template) = laravel::config()
+        .section::<laravel::config::database::Database>()
+        .connections
+        .get(&name)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    match crate::bootstrap::database::dialect(&template) {
+        Ok(crate::bootstrap::database::Dialect::Postgres) | Err(_) => Ok(()),
+        Ok(other) => Err(TenancyError::Config(format!(
+            "TENANCY_FAILOVER={} needs PostgreSQL, but the connection `{name}` is {}; \
+             failover of other databases belongs to their own tooling behind a stable endpoint \
+             (set TENANCY_FAILOVER=off)",
+            if mode == crate::config::FailoverMode::Auto {
+                "auto"
+            } else {
+                "follow"
+            },
+            match other {
+                crate::bootstrap::database::Dialect::MySql => "MySQL",
+                _ => "SQLite",
+            }
+        ))
+        .into()),
     }
 }
 
