@@ -135,10 +135,11 @@ or, in `Cargo.toml`, with the features you need:
 
 ```toml
 [dependencies]
-laravel-rust-tenants = { version = "0.4", features = ["postgres"] }
+laravel-rust-tenants = { version = "0.5", features = ["postgres"] }
 ```
 
-The crate needs `laravel-rust` 0.3 and Rust 1.99 or later.
+The crate needs `laravel-rust` 0.4 and Rust 1.99 or later. Applications on `laravel-rust` 0.3 use
+`laravel-rust-tenants` 0.4.
 
 ## Setup
 
@@ -969,7 +970,7 @@ processes started by `scripts/test-services.sh`).
 
 ## Framework limitations
 
-Laravel Rust 0.3 doesn't allow some of what the design asks for. For each, this crate does the
+Laravel Rust 0.4 doesn't allow some of what the design asks for. For each, this crate does the
 closest sound thing:
 
 - **Config is immutable at runtime.** Overrides (mail, services, broadcast, timezone, locale) are
@@ -984,8 +985,9 @@ closest sound thing:
   without `InTenant` runs in central context.
 - **No programmatic command invocation.** `tenants:run` starts a child process per tenant, with
   `TENANCY_TENANT` set, instead of calling the command in-process.
-- **The S3 disk has no prefix option.** `TenantDisk` applies the tenant prefix itself. The raw
-  disk (`TenantDisk::raw`) is unprefixed.
+- **The S3 disk's prefix is fixed per disk.** `TenantDisk` applies the tenant prefix itself, below
+  the template disk's own `prefix` (`AWS_PREFIX`) in a shared bucket. A tenant's own bucket is used
+  from its root. The raw disk (`TenantDisk::raw`) has no tenant prefix.
 - **Ids must map one-to-one onto identifiers.** String ids are limited to `[a-z0-9-]`, so a
   tenant's database, schema and directory names can never collide with another tenant's.
 - **Migrations are forward-only.** Rollback needs explicit `down` functions registered with the

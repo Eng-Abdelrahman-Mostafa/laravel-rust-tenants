@@ -261,3 +261,86 @@ async fn tenant_files_on_a_real_s3_server() {
         std::panic::resume_unwind(panic);
     }
 }
+
+/// A template disk with its own `prefix` (Laravel Rust's `AWS_PREFIX`): tenants in the shared
+/// bucket nest under it, and a tenant's own bucket is still used from its root.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prefixed_template_disk() {
+    let Some(server) = server() else {
+        common::skip("TENANCY_TEST_S3_ENDPOINT isn't set (run scripts/test-services.sh up)");
+        return;
+    };
+    if !common::postgres_available() {
+        return;
+    }
+    let run = tenancy::testing::run_id();
+    let shared = format!("lrt-{run}-pshared");
+    let own = format!("lrt-{run}-pown");
+    for bucket in [&shared, &own] {
+        server.create_bucket(bucket);
+    }
+
+    let disk = {
+        let mut disk = S3Disk::new(shared.clone(), "us-east-1").prefix("app");
+        disk.endpoint = Some(server.endpoint.clone());
+        disk.path_style = true;
+        disk.credentials = Some(S3Credentials {
+            access_key: server.key.clone(),
+            secret_key: server.secret.clone(),
+            session_token: None,
+        });
+        disk
+    };
+    let app = common::configure("s3p", |builder| {
+        common::default_tenancy(builder).bootstrapper(Storage)
+    })
+    .with_envs([("TENANCY_S3_DISK", "tenants_s3".to_owned())])
+    .with_config(move |config, _| {
+        config
+            .section_mut::<Filesystems>()
+            .disks
+            .insert("tenants_s3".into(), DiskConfig::S3(disk.clone()));
+    })
+    .create();
+
+    let outcome = {
+        let server = &server;
+        let (shared, own) = (shared.clone(), own.clone());
+        common::with_central(&app, "s3p", async move |tenancy: Tenancy| {
+            let provisioner = Provisioner::new(tenancy.clone());
+            let one = provisioner.provision(Tenant::new(1)).await.unwrap();
+            let owner = provisioner
+                .provision(
+                    Tenant::new(2).with("tenancy_storage", serde_json::json!({ "bucket": own })),
+                )
+                .await
+                .unwrap();
+            for tenant in [&one, &owner] {
+                tenancy
+                    .run(tenant.clone(), async {
+                        let disk = tenancy::storage::disk().unwrap();
+                        disk.put("a.txt", "x").await.unwrap();
+                        assert_eq!(disk.all_files("").await.unwrap(), ["a.txt"]);
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(server.keys(&shared), ["app/tenants/1/a.txt"]);
+            assert_eq!(server.keys(&own), ["a.txt"]);
+
+            let plan = tenancy::purge::preview(&tenancy, &one).await.unwrap();
+            assert!(plan.allowed(), "{:?}", plan.refusals);
+            tenancy::purge::purge(&tenancy, &plan, &one.id.to_string())
+                .await
+                .unwrap();
+            assert!(server.keys(&shared).is_empty());
+        })
+    };
+    let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(outcome)).await;
+    for bucket in [&shared, &own] {
+        server.remove_bucket(bucket);
+    }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

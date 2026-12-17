@@ -4,8 +4,8 @@
 //!
 //! - **Local** (default): a directory of its own, `<base path>/<local_root>/<id>`.
 //! - **S3, shared bucket** (`TenancyConfig::storage.s3_disk`): the template disk's bucket, with
-//!   every path under `tenants/<id>/`. The framework's S3 disk has no prefix option, so
-//!   [`TenantDisk`] applies the prefix itself; use its methods, not the raw disk.
+//!   every path under `tenants/<id>/` (below the template disk's own `prefix`, if it has one).
+//!   [`TenantDisk`] applies the tenant prefix itself; use its methods, not the raw disk.
 //! - **S3, own bucket**: when the tenant's data has `tenancy_storage.bucket`, that bucket.
 //!
 //! [`disk`] fails outside a tenant scope instead of falling back to some other disk, so code can't
@@ -130,6 +130,11 @@ pub fn build(tenancy: &Tenancy, target: &StorageTarget) -> Result<Disk> {
                 Some(DiskConfig::S3(s3)) => {
                     let mut s3 = s3.clone();
                     s3.bucket.clone_from(bucket);
+                    // A shared bucket keeps the template's prefix, so tenant prefixes nest under
+                    // it; a tenant's own bucket is used from its root.
+                    if matches!(target, StorageTarget::OwnBucket(_)) {
+                        s3.prefix.clear();
+                    }
                     laravel::storage::build(s3)
                 }
                 _ => Err(TenancyError::Config(format!(

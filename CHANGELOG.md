@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
+### Changed
+
+- **Requires `laravel-rust` 0.4** (was 0.3). Cargo can't build one application against two
+  `laravel-rust` versions, so this is a breaking release: applications that stay on
+  `laravel-rust` 0.3 keep `laravel-rust-tenants` 0.4.
+- Tenant files in a shared S3 bucket nest under the template disk's `prefix` (Laravel Rust 0.4's
+  `AWS_PREFIX` / `S3Disk::prefix`), at `<prefix>/tenants/<id>/`. A tenant's own bucket is used
+  from its root, as before, even when the template disk has a prefix.
+
+### Upgrading from 0.4
+
+1. In `Cargo.toml`, set `laravel-rust = "=0.4.0"` (and any `laravel-rust-*` crates you name
+   directly to `=0.4.0`) and `laravel-rust-tenants = "0.5"`.
+2. Work through the [Laravel Rust 0.4 upgrade guide](https://github.com/laravel/rust-framework/blob/v0.4.0/docs/upgrade.md#v0-4-0)
+   for your own code. This crate's public API is unchanged.
+3. If you set `AWS_PREFIX` on the disk named by `TENANCY_S3_DISK`, tenant files in the shared
+   bucket move under that prefix. Copy existing objects from `tenants/` to `<prefix>/tenants/`, or
+   leave the prefix unset on that disk.
+4. Dependents: use `laravel-rust-moneyable` 0.2, `laravel-rust-subscriptions` 0.3 and
+   `laravel-rust-mcp-guard` 0.2, which are built on the same versions.
+
 ## [0.4.1] - 2026-12-17
 
 ### Changed
