@@ -599,8 +599,7 @@ impl PurgeTenant {
     }
 }
 
-/// Back up tenants: one dump plus a JSON manifest each, in `--dir`. See
-/// [`tenancy::backup`](crate::backup).
+/// Back up tenants: one dump plus a JSON manifest each, in `--dir`.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:backup")]
 pub struct BackupTenants {

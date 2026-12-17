@@ -304,6 +304,25 @@ fn start_servers(label: &str, replicas: usize) -> Option<Servers> {
 }
 
 fn app(servers: &Servers, label: &str, extra: Vec<(&'static str, String)>) -> ApplicationBuilder {
+    let envs = envs(servers, label, extra);
+    let label = label.to_owned();
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs(envs)
+        .with_config(move |config, _| {
+            tenancy::testing::configure(config.section_mut::<TenancyConfig>(), &label);
+        })
+        .with_providers(|providers| {
+            providers.add(TenancyServiceProvider::new().bootstrappers(common::default_tenancy));
+        })
+}
+
+/// The environment of the test application: the cluster's servers plus `extra`.
+fn envs(
+    servers: &Servers,
+    label: &str,
+    extra: Vec<(&'static str, String)>,
+) -> Vec<(&'static str, String)> {
     let central = tenancy::testing::database_name(label);
     let read_hosts: Vec<String> = (1..servers.ports.len())
         .map(|node| servers.address(node))
@@ -321,16 +340,18 @@ fn app(servers: &Servers, label: &str, extra: Vec<(&'static str, String)>) -> Ap
         ("TENANCY_FAILOVER_TIMEOUT", "20".to_owned()),
     ];
     envs.extend(extra);
-    let label = label.to_owned();
-    Application::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_envs(envs)
-        .with_config(move |config, _| {
-            tenancy::testing::configure(config.section_mut::<TenancyConfig>(), &label);
-        })
-        .with_providers(|providers| {
-            providers.add(TenancyServiceProvider::new().bootstrappers(common::default_tenancy));
-        })
+    envs
+}
+
+/// Run the standalone `tenancy-agent` binary, as a database host would, with `envs` as its whole
+/// configuration and a working directory without a `.env`.
+fn agent_binary(servers: &Servers, envs: &[(&'static str, String)], args: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tenancy-agent"))
+        .args(args.split_whitespace())
+        .envs(envs.iter().map(|(key, value)| (*key, value.as_str())))
+        .current_dir(&servers.dir)
+        .output()
+        .expect("tenancy-agent runs")
 }
 
 async fn add_note(body: &str) {
@@ -533,20 +554,18 @@ async fn automatic_failover_rejoin_and_switch_back() {
         return;
     };
     let (n0, n1, n2) = (servers.address(0), servers.address(1), servers.address(2));
-    let app = app(
-        &servers,
-        "auto",
-        vec![
-            ("TENANCY_FAILOVER", "auto".to_owned()),
-            ("TENANCY_FAILOVER_AFTER", "2".to_owned()),
-            ("TENANCY_FAILOVER_WAIT", "30".to_owned()),
-            ("TENANCY_FAILOVER_RECHECK_INTERVAL", "0.2".to_owned()),
-            ("REDIS_URL", redis),
-            ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
-        ],
-    )
-    .with_events(|events, _| record_cluster_events(events))
-    .create();
+    let extra = vec![
+        ("TENANCY_FAILOVER", "auto".to_owned()),
+        ("TENANCY_FAILOVER_AFTER", "2".to_owned()),
+        ("TENANCY_FAILOVER_WAIT", "30".to_owned()),
+        ("TENANCY_FAILOVER_RECHECK_INTERVAL", "0.2".to_owned()),
+        ("REDIS_URL", redis),
+        ("TENANCY_CENTRAL_CACHE_STORE", "redis".to_owned()),
+    ];
+    let host_envs = envs(&servers, "auto", extra.clone());
+    let app = app(&servers, "auto", extra)
+        .with_events(|events, _| record_cluster_events(events))
+        .create();
     common::with_central(&app, "auto", async |tenancy: Tenancy| {
         let provisioner = Provisioner::new(tenancy.clone());
         let acme = provisioner.provision(Tenant::new(0)).await.unwrap();
@@ -617,18 +636,18 @@ async fn automatic_failover_rejoin_and_switch_back() {
             "the promotion is counted once, by whichever monitor (the app's own check loop \
              included) did it"
         );
-        let text = first.metrics().to_prometheus();
+        let exposition = first.metrics().to_prometheus();
         assert!(
-            text.contains(&format!(
+            exposition.contains(&format!(
                 "tenancy_cluster_primary{{server=\"{promoted}\"}} 1"
             )),
-            "{text}"
+            "{exposition}"
         );
         assert!(
-            text.contains(&format!(
+            exposition.contains(&format!(
                 "tenancy_cluster_role{{server=\"{n0}\",role=\"down\"}} 1"
             )),
-            "{text}"
+            "{exposition}"
         );
         let (new, other) = if promoted == n1 { (1, 2) } else { (2, 1) };
         held.await
@@ -749,13 +768,16 @@ async fn automatic_failover_rejoin_and_switch_back() {
             },
         );
 
-        // A replica that stopped is started again by its agent.
+        // A replica that stopped is started again by its agent: here the standalone binary, with
+        // nothing but the environment, as on a database host without the application.
         servers.kill(other);
         tenancy.replicas().check().await;
-        app.command(&agent(other))
-            .await
-            .assert_successful()
-            .assert_output_contains("Started the replica");
+        let output = agent_binary(&servers, &host_envs, &agent(other));
+        assert!(
+            output.status.success() && text(&output).contains("Started the replica"),
+            "{}",
+            text(&output)
+        );
         servers.wait("the restarted replica streams", || servers.streaming(other));
         app.command("tenants:cluster")
             .await

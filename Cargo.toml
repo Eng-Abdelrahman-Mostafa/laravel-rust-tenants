@@ -44,6 +44,12 @@ url = "2"
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }
 
+# The package's commands as a binary of their own, for database hosts (`tenants:cluster:agent`).
+[[bin]]
+name = "tenancy-agent"
+path = "src/bin/tenancy-agent.rs"
+required-features = ["postgres"]
+
 [[example]]
 name = "minimal"
 path = "examples/minimal/main.rs"
